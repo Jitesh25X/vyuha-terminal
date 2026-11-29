@@ -272,11 +272,12 @@ class RiskGate {
   // Everything evaluate and check share, so the two cannot drift: the pause observation, the facts and the
   // chain. `mode` says what is left out. Fills `out` (a GateDecision, GateCheck or ModifyDecision, in place:
   // copying one costs tens of ns on the hot path) except stamp.eval_ns, and returns the facts. `way` is the
-  // direction the caller worked out. Defined and used only in risk_gate.cc.
+  // direction the caller worked out. Defined and used only in risk_gate.cc. Declared `inline` as well as
+  // always_inline: GCC refuses the attribute without it (-Werror=attributes).
   template <class Out>
-  [[nodiscard, gnu::always_inline]] GateFacts run_chain(GateContext& ctx, const oms::OrderDetails& order,
-                                                        Mode mode, const Direction& way,
-                                                        Out& out) const noexcept;
+  [[nodiscard, gnu::always_inline]] inline GateFacts run_chain(GateContext& ctx,
+                                                               const oms::OrderDetails& order, Mode mode,
+                                                               const Direction& way, Out& out) const noexcept;
 
   std::array<Rule, kRuleCount> rules_{};
   std::size_t count_{0};
