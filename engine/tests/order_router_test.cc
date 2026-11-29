@@ -92,6 +92,15 @@ class FakeBroker final : public IOrderSender, public IBrokerOrderBook {
     cancels.push_back(order.details.id);
     return true;
   }
+  // NOLINTNEXTLINE(bugprone-exception-escape): a test's allocation failure may terminate
+  [[nodiscard]] bool modify(const risk::ApprovedModify& approved) noexcept override {
+    if (busy || refuse_modify) {
+      return false;
+    }
+    modifies.push_back(approved.request());
+    modify_clients.emplace_back(approved.order().client_order_id.view());
+    return true;
+  }
   [[nodiscard]] std::expected<std::vector<BrokerOrderView>, Error> find_by_tag(
       std::string_view tag) override {
     if (book_down) {
@@ -108,6 +117,9 @@ class FakeBroker final : public IOrderSender, public IBrokerOrderBook {
   std::vector<std::string> tags;
   std::vector<std::int32_t> sent_qty;
   std::vector<Uuid> cancels;
+  std::vector<risk::ModifyRequest> modifies;
+  std::vector<std::string> modify_clients;
+  bool refuse_modify{false};
   BrokerOrderView view;
   bool busy{false};
   bool book_down{false};
@@ -143,13 +155,37 @@ struct Rig {
     return router.submit(h, testing::approve(oms.order(h).details, clock));
   }
   OrderHandle restored(OrderStatus status, std::int32_t filled = 0, std::int32_t qty = 10) {
-    RecoveredOrder r{.details = order_of(qty)};
+    return restored_as(order_of(qty), status, filled);
+  }
+  OrderHandle restored_as(const OrderDetails& details, OrderStatus status, std::int32_t filled = 0) {
+    RecoveredOrder r{.details = details};
     r.status = status;
     r.seq = 3;
     r.filled_qty = filled;
     return oms.restore(r).value();
   }
 };
+
+constexpr Price kOurPrice = Price::from_units(1'000'000);  // order_of's limit price
+
+// The broker's book for a working order, as an adapter that says everything reports it.
+BrokerOrderView working(std::int32_t qty, std::optional<Price> price = kOurPrice,
+                        std::optional<Price> trigger = std::nullopt, std::int32_t filled = 0) {
+  return {.state = filled > 0 ? BrokerState::kPartiallyFilled : BrokerState::kOpen,
+          .filled_qty = filled,
+          .average_price = filled > 0 ? kOurPrice : Price{},
+          .broker_order_id = "B1",
+          .qty = qty,
+          .price = price,
+          .trigger_price = trigger};
+}
+
+OrderDetails stop_limit_of(std::int32_t qty) {
+  OrderDetails d = order_of(qty);
+  d.order_type = OrderType::kSl;
+  d.trigger_price = Price::from_units(990'000);
+  return d;
+}
 
 TEST(BrokerTag, KeepsLettersAndDigitsAndTheTail) {
   EXPECT_EQ(broker_tag("0190a3b4-7c2d-7e11-8f00-aabbccddeeff", 20), "7e118f00aabbccddeeff");
@@ -492,13 +528,73 @@ TEST(OrderRouter, CancelAllAsksForARestoredApprovedOrderButNotAQueuedOne) {
 TEST(OrderRouterRecovery, AModifyInFlightTakesTheBrokersValues) {
   Rig r;
   r.broker.tags = {tag_of_client()};
-  r.broker.view = {
-      .state = BrokerState::kOpen, .broker_order_id = "B1", .qty = 5, .price = Price::from_units(2'000'000)};
+  r.broker.view = working(5);
   const OrderHandle h = r.restored(kModifyPending);
   EXPECT_EQ(r.router.recover(h, r.broker), Recovery::kResolved);
   EXPECT_EQ(r.oms.order(h).status, kOpen);
   EXPECT_EQ(r.oms.order(h).details.qty, 5);
-  EXPECT_EQ(r.oms.order(h).details.price, Price::from_units(2'000'000));
+  EXPECT_EQ(r.oms.order(h).details.price, kOurPrice);
+}
+
+// ADR-029, amended again (owner, 2026-11-29): an order caught by the crash with a modify and a cancel both
+// out is CANCEL_PENDING, its row holds the higher qty, and restore doesn't know a modify is out. Its qty is
+// checked against the broker's as an OPEN order's is, and a broker-FILLED order must come back FILLED, or it
+// stays blocked with RECON_MISMATCH. Buy 10, a raise to 14 recorded (row qty 14), then a cancel recorded.
+TEST(OrderRouterRecovery, ACancelPendingRaiseTheBrokerRefusedAndFilledStaysBlocked) {
+  for (const std::int32_t broker_qty : {10, 0}) {  // 0: the adapter didn't say, so only the backstop sees it
+    Rig r;
+    r.broker.tags = {tag_of_client()};
+    r.broker.view = {.state = BrokerState::kFilled,
+                     .filled_qty = 10,
+                     .average_price = Price::from_units(1'000'000),
+                     .broker_order_id = "B1",
+                     .qty = broker_qty};
+    const OrderHandle h = r.restored(kCancelPending, 0, 14);
+    EXPECT_EQ(r.router.recover(h, r.broker), Recovery::kUnresolved) << "broker qty " << broker_qty;
+    EXPECT_GE(r.oms.recon_mismatches(), 1U);
+    EXPECT_TRUE(r.oms.order(h).needs_reconcile);  // blocked: never a working, modifiable 10/14
+    if (broker_qty == 10) {
+      EXPECT_EQ(r.oms.order(h).status, kCancelPending);  // the qty check stops it before anything is applied
+    } else {
+      // The backstop runs after the catch-up fills, which are facts and stay recorded (ADR-024).
+      EXPECT_EQ(r.oms.order(h).filled_qty, 10);
+    }
+  }
+}
+
+TEST(OrderRouterRecovery, ACancelPendingRaiseWhoseCancelTheBrokerRefusedStaysBlocked) {
+  Rig r;
+  r.broker.tags = {tag_of_client()};
+  r.broker.view = working(10);
+  const OrderHandle h = r.restored(kCancelPending, 0, 14);
+  EXPECT_EQ(r.router.recover(h, r.broker), Recovery::kUnresolved);
+  EXPECT_EQ(r.oms.recon_mismatches(), 1U);
+  EXPECT_TRUE(r.oms.order(h).needs_reconcile);
+  EXPECT_EQ(r.oms.order(h).status, kCancelPending);  // not OPEN at 14: still reachable by cancel_all
+  EXPECT_EQ(r.router.cancel_all().asked, 1U);
+}
+
+// The cut variant: the row keeps 10 while a cut to 6 is out. The broker at 6 took the cut: blocked. At 10 it
+// refused the cut and the cancel: the order is what the OMS says, so it resolves (this one held before too).
+TEST(OrderRouterRecovery, ACancelPendingCutIsCheckedAgainstTheBrokersQty) {
+  {
+    Rig r;
+    r.broker.tags = {tag_of_client()};
+    r.broker.view = working(6);
+    const OrderHandle h = r.restored(kCancelPending, 0, 10);
+    EXPECT_EQ(r.router.recover(h, r.broker), Recovery::kUnresolved);
+    EXPECT_EQ(r.oms.recon_mismatches(), 1U);
+    EXPECT_TRUE(r.oms.order(h).needs_reconcile);
+  }
+  {
+    Rig r;
+    r.broker.tags = {tag_of_client()};
+    r.broker.view = working(10);
+    const OrderHandle h = r.restored(kCancelPending, 0, 10);
+    EXPECT_EQ(r.router.recover(h, r.broker), Recovery::kResolved);
+    EXPECT_EQ(r.oms.order(h).status, kOpen);
+    EXPECT_EQ(r.oms.recon_mismatches(), 0U);
+  }
 }
 
 TEST(OrderRouterRecovery, ABrokerQtyWeDontKnowAboutStaysBlocked) {
@@ -607,7 +703,7 @@ TEST(OrderRouterRecovery, PendingStatesResolve) {
   {
     Rig r;
     r.broker.tags = {tag_of_client()};
-    r.broker.view = {.state = BrokerState::kOpen};
+    r.broker.view = working(10);  // a working order needs the broker's values to resolve (ADR-029, third)
     const OrderHandle h = r.restored(kCancelPending);
     EXPECT_EQ(r.router.recover(h, r.broker), Recovery::kResolved);
     EXPECT_EQ(r.oms.order(h).status, kOpen);
@@ -628,6 +724,191 @@ TEST(OrderRouterRecovery, PendingStatesResolve) {
     EXPECT_EQ(r.router.recover(h, r.broker), Recovery::kResolved);
     EXPECT_EQ(r.oms.order(h).status, kCancelled);
   }
+}
+
+// ADR-029, amended a third time (owner, 2026-11-29): BrokerOrderView::qty 0 means the adapter didn't say.
+// An order restored mid-change (MODIFY_PENDING, CANCEL_PENDING, or PARTIALLY_FILLED, which a fill during a
+// modify leaves with the raised qty in its row) that the broker still has working is held: resolving it
+// would take the row's raised qty as the order's, and a later "cut" below it would skip R-KILL and raise it
+// at the broker. Buy 10, a raise to 14 recorded (row qty 14), then the crash.
+TEST(OrderRouterRecovery, AMidChangeOrderTheBrokerHasWorkingWithoutAQtyStaysBlocked) {
+  for (const OrderStatus status : {kModifyPending, kCancelPending, kPartiallyFilled}) {
+    for (const std::optional<Price> price : {std::optional<Price>{kOurPrice}, std::optional<Price>{}}) {
+      const std::int32_t filled = status == kPartiallyFilled ? 2 : 0;
+      Rig r;
+      r.broker.tags = {tag_of_client()};
+      r.broker.view = working(0, price, std::nullopt, filled);
+      const OrderHandle h = r.restored(status, filled, 14);
+      const std::string name = std::string(to_string(status)) + (price ? " priced" : " bare");
+      EXPECT_EQ(r.router.recover(h, r.broker), Recovery::kUnresolved) << name;
+      EXPECT_EQ(r.oms.order(h).status, status) << name;
+      EXPECT_EQ(r.oms.order(h).details.qty, 14) << name;
+      EXPECT_TRUE(r.oms.order(h).needs_reconcile) << name;
+      EXPECT_EQ(r.oms.recon_mismatches(), 1U) << name;
+      EXPECT_EQ(r.router.cancel_all().asked, 1U) << name;  // still reachable by the kill switch
+    }
+  }
+}
+
+// The code reviewer's probe: the cancel was refused and 3 traded, and the broker gave no qty. It must not
+// come back PARTIALLY_FILLED 3/14 and working.
+TEST(OrderRouterRecovery, ACancelPendingWithFillsAndNoBrokerQtyStaysBlocked) {
+  Rig r;
+  r.broker.tags = {tag_of_client()};
+  r.broker.view = {.state = BrokerState::kOpen,
+                   .filled_qty = 3,
+                   .average_price = kOurPrice,
+                   .broker_order_id = "B1",
+                   .price = kOurPrice};
+  const OrderHandle h = r.restored(kCancelPending, 0, 14);
+  EXPECT_EQ(r.router.recover(h, r.broker), Recovery::kUnresolved);
+  EXPECT_NE(r.oms.order(h).status, kPartiallyFilled);
+  EXPECT_TRUE(r.oms.order(h).needs_reconcile);
+  EXPECT_EQ(r.oms.recon_mismatches(), 1U);
+}
+
+// An OPEN row never holds a pending change (a modify's request is durable before it is sent, ADR-025, and
+// puts the row in MODIFY_PENDING), so an adapter that gives no values still settles it. Guard against
+// over-blocking: this held before the fix too.
+TEST(OrderRouterRecovery, AnOpenOrderWithoutBrokerValuesStillResolves) {
+  Rig r;
+  r.broker.tags = {tag_of_client()};
+  r.broker.view = {.state = BrokerState::kOpen, .broker_order_id = "B1"};
+  const OrderHandle h = r.restored(kOpen);
+  EXPECT_EQ(r.router.recover(h, r.broker), Recovery::kResolved);
+  EXPECT_EQ(r.oms.order(h).status, kOpen);
+  EXPECT_EQ(r.oms.recon_mismatches(), 0U);
+}
+
+// The same for a price or trigger the order has: a mid-change order whose broker didn't say it is held, since
+// a price change may have been out (a restored order doesn't know).
+TEST(OrderRouterRecovery, AMidChangeOrderWithoutTheBrokersPriceOrTriggerStaysBlocked) {
+  for (const OrderStatus status : {kModifyPending, kCancelPending, kPartiallyFilled}) {
+    const std::int32_t filled = status == kPartiallyFilled ? 2 : 0;
+    {
+      Rig r;
+      r.broker.tags = {tag_of_client()};
+      r.broker.view = working(10, std::nullopt, std::nullopt, filled);
+      const OrderHandle h = r.restored(status, filled);
+      EXPECT_EQ(r.router.recover(h, r.broker), Recovery::kUnresolved) << to_string(status) << " no price";
+      EXPECT_TRUE(r.oms.order(h).needs_reconcile);
+    }
+    {
+      Rig r;
+      r.broker.tags = {tag_of_client()};
+      r.broker.view = working(10, kOurPrice, std::nullopt, filled);
+      const OrderHandle h = r.restored_as(stop_limit_of(10), status, filled);
+      EXPECT_EQ(r.router.recover(h, r.broker), Recovery::kUnresolved) << to_string(status) << " no trigger";
+      EXPECT_TRUE(r.oms.order(h).needs_reconcile);
+    }
+  }
+}
+
+// The code reviewer's probe: a price modify out, a cancel recorded, the crash. The broker applied the modify
+// and refused the cancel: the order must not come back OPEN at the old price. The same for a trigger, and for
+// every working status (ADR-029, amended a third time).
+TEST(OrderRouterRecovery, APriceOrTriggerTheBrokerChangedStaysBlocked) {
+  for (const OrderStatus status : {kOpen, kPartiallyFilled, kCancelPending, kModifyPending}) {
+    const std::int32_t filled = status == kPartiallyFilled ? 2 : 0;
+    {
+      Rig r;
+      r.broker.tags = {tag_of_client()};
+      r.broker.view = working(10, Price::from_units(1'100'000), std::nullopt, filled);
+      const OrderHandle h = r.restored(status, filled);
+      EXPECT_EQ(r.router.recover(h, r.broker), Recovery::kUnresolved) << to_string(status) << " price";
+      EXPECT_EQ(r.oms.order(h).details.price, kOurPrice);
+      EXPECT_TRUE(r.oms.order(h).needs_reconcile);
+      EXPECT_EQ(r.oms.recon_mismatches(), 1U);
+    }
+    {
+      Rig r;
+      r.broker.tags = {tag_of_client()};
+      r.broker.view = working(10, kOurPrice, Price::from_units(980'000), filled);
+      const OrderHandle h = r.restored_as(stop_limit_of(10), status, filled);
+      EXPECT_EQ(r.router.recover(h, r.broker), Recovery::kUnresolved) << to_string(status) << " trigger";
+      EXPECT_TRUE(r.oms.order(h).needs_reconcile);
+      EXPECT_EQ(r.oms.recon_mismatches(), 1U);
+    }
+  }
+}
+
+// No false positive: a MARKET order has no price and a LIMIT order no trigger, and an adapter may report
+// either as absent or as 0. Guard against over-blocking: this held before the fix too.
+TEST(OrderRouterRecovery, AMarketOrderOrOneWithoutATriggerIsNotAPriceMismatch) {
+  OrderDetails market = order_of(10);
+  market.order_type = OrderType::kMarket;
+  market.price.reset();
+  for (const OrderStatus status : {kOpen, kCancelPending}) {
+    for (const std::optional<Price> none : {std::optional<Price>{}, std::optional<Price>{Price{}}}) {
+      {
+        Rig r;
+        r.broker.tags = {tag_of_client()};
+        r.broker.view = working(10, none, none);
+        const OrderHandle h = r.restored_as(market, status);
+        EXPECT_EQ(r.router.recover(h, r.broker), Recovery::kResolved) << to_string(status) << " market";
+        EXPECT_EQ(r.oms.order(h).status, kOpen);
+        EXPECT_EQ(r.oms.recon_mismatches(), 0U);
+      }
+      {
+        Rig r;
+        r.broker.tags = {tag_of_client()};
+        r.broker.view = working(10, kOurPrice, none);
+        const OrderHandle h = r.restored(status);
+        EXPECT_EQ(r.router.recover(h, r.broker), Recovery::kResolved) << to_string(status) << " limit";
+        EXPECT_EQ(r.oms.order(h).status, kOpen);
+        EXPECT_EQ(r.oms.recon_mismatches(), 0U);
+      }
+    }
+  }
+}
+
+// A qty above the row's can't be ours: the row holds the higher of the old and new qty while a modify is out.
+TEST(OrderRouterRecovery, AModifyPendingAboveItsRowsQtyStaysBlocked) {
+  Rig r;
+  r.broker.tags = {tag_of_client()};
+  r.broker.view = working(12);
+  const OrderHandle h = r.restored(kModifyPending);
+  EXPECT_EQ(r.router.recover(h, r.broker), Recovery::kUnresolved);
+  EXPECT_EQ(r.oms.order(h).status, kModifyPending);
+  EXPECT_EQ(r.oms.order(h).details.qty, 10);
+  EXPECT_TRUE(r.oms.order(h).needs_reconcile);
+}
+
+// The owner (ADR-029, amended a third time): a broker-CANCELLED order restored as MODIFY_PENDING records only
+// the broker's cancel. No modify answer nobody sent goes in the log, whether or not the book gives values.
+TEST(OrderRouterRecovery, AModifyPendingTheBrokerCancelledRecordsOnlyTheCancel) {
+  for (const bool values : {false, true}) {
+    Rig r;
+    r.broker.tags = {tag_of_client()};
+    r.broker.view = {.state = BrokerState::kCancelled, .broker_order_id = "B1"};
+    if (values) {
+      r.broker.view.qty = 6;
+      r.broker.view.price = Price::from_units(1'100'000);
+    }
+    const OrderHandle h = r.restored(kModifyPending);
+    const std::size_t before = r.sink.events.size();
+    EXPECT_EQ(r.router.recover(h, r.broker), Recovery::kResolved) << values;
+    EXPECT_EQ(r.oms.order(h).status, kCancelled);
+    ASSERT_EQ(r.sink.events.size(), before + 1) << values;  // one row: the cancel
+    const OrderEventRecord& row = r.sink.events.back();
+    EXPECT_EQ(row.from, kModifyPending);
+    EXPECT_EQ(row.to, kCancelled);
+    EXPECT_FALSE(row.modify.applied);
+    EXPECT_EQ(row.modify.qty, 0);
+    EXPECT_EQ(row.modify.row_qty, 0);
+  }
+}
+
+// Pinned: the broker rejected an order we have as CANCEL_PENDING. A post-ack reject isn't a cancel's answer:
+// held, never guessed into CANCELLED or OPEN.
+TEST(OrderRouterRecovery, ACancelPendingTheBrokerRejectedStaysBlocked) {
+  Rig r;
+  r.broker.tags = {tag_of_client()};
+  r.broker.view = {.state = BrokerState::kRejected, .broker_order_id = "B1", .qty = 10, .price = kOurPrice};
+  const OrderHandle h = r.restored(kCancelPending);
+  EXPECT_EQ(r.router.recover(h, r.broker), Recovery::kUnresolved);
+  EXPECT_EQ(r.oms.order(h).status, kCancelPending);
+  EXPECT_TRUE(r.oms.order(h).needs_reconcile);
 }
 
 TEST(OrderRouterRecovery, AnOpenOrderTheBrokerLacksIsAMismatch) {
@@ -1683,6 +1964,7 @@ TEST(SendBudget, ATokenIsStampedWhenTheOrderLeavesNotWhenThePollBegan) {
       return true;
     }
     [[nodiscard]] bool cancel(const Order& /*order*/) noexcept override { return true; }
+    [[nodiscard]] bool modify(const risk::ApprovedModify& /*approved*/) noexcept override { return false; }
 
    private:
     SimClock* clock_;
@@ -1734,6 +2016,635 @@ TEST(OpsWindow, ALowerCapAppliesToOrdersAlreadyInTheWindow) {
   EXPECT_TRUE(w.has_token(1'000, 6));
   EXPECT_FALSE(w.has_token(1'000, 5));
   EXPECT_FALSE(w.has_token(1'000, 2));
+}
+
+// ---- OrderRouter::modify (M2.5c1, D-59) ----
+
+using risk::ModifyRequest;
+
+struct ModRig : Rig {
+  // An acked order: OPEN, with everything up to there durable.
+  OrderHandle open_order(std::int32_t qty = 10, std::string_view client = kClient) {
+    const OrderHandle h = oms.create(order_of(qty, client)).value();
+    EXPECT_TRUE(router.submit(h, testing::approve(oms.order(h).details, clock)));
+    sink.durable_count = sink.events.size();
+    EXPECT_EQ(router.poll(), 1U);
+    EXPECT_TRUE(oms.apply(h, E::kBrokerAck, {.broker_order_id = "B1"}));
+    sink.durable_count = sink.events.size();
+    return h;
+  }
+  OrderHandle sent_order(std::int32_t qty = 10) {
+    const OrderHandle h = fresh(qty);
+    EXPECT_TRUE(submit(h));
+    sink.durable_count = sink.events.size();
+    EXPECT_EQ(router.poll(), 1U);
+    sink.durable_count = sink.events.size();
+    return h;
+  }
+  risk::ApprovedModify approval(OrderHandle h, const ModifyRequest& request) const {
+    return testing::approve_modify(oms.order(h), request, clock);
+  }
+  std::expected<void, Error> modify(OrderHandle h, const ModifyRequest& request) {
+    return router.modify(h, approval(h, request));
+  }
+  void settle() { sink.durable_count = sink.events.size(); }
+};
+
+constexpr ModifyRequest kRepriced{.price = Price::from_units(1'010'000)};
+constexpr ModifyRequest kCut{.qty = 6};
+constexpr ModifyRequest kRaise{.qty = 20};
+
+TEST(ModifyRouter, TheRequestIsRecordedBeforeSendingAndSentOnlyOnceDurable) {
+  ModRig r;
+  const OrderHandle h = r.open_order();
+  const std::size_t before = r.sink.events.size();
+  ASSERT_TRUE(r.modify(h, kRepriced));
+  ASSERT_EQ(r.sink.events.size(), before + 1);  // MODIFY_REQUEST, with the gate's stamp
+  const OrderEventRecord& e = r.sink.events.back();
+  EXPECT_EQ(e.to, kModifyPending);
+  EXPECT_EQ(e.modify.price, kRepriced.price);
+  EXPECT_TRUE(e.gate.has_value());
+  EXPECT_EQ(r.oms.order(h).status, kModifyPending);
+
+  EXPECT_EQ(r.router.poll(), 0U);  // not durable yet
+  EXPECT_TRUE(r.broker.modifies.empty());
+  r.settle();
+  r.router.poll();
+  ASSERT_EQ(r.broker.modifies.size(), 1U);
+  EXPECT_EQ(r.broker.modifies[0], kRepriced);
+  EXPECT_EQ(r.router.modifies_sent(), 1U);
+  r.router.poll();
+  EXPECT_EQ(r.broker.modifies.size(), 1U);  // and only once
+
+  ASSERT_TRUE(r.oms.apply(h, E::kModifyConfirm));
+  EXPECT_EQ(r.oms.order(h).status, kOpen);
+  EXPECT_EQ(r.oms.order(h).details.price, kRepriced.price);
+  r.router.poll();
+  EXPECT_EQ(r.router.modifies_queued(), 0U);
+  EXPECT_EQ(r.oms.illegal_transitions(), 0U);
+}
+
+TEST(ModifyRouter, OneModifyOutPerOrderAndTheNextWaitsForTheAnswer) {
+  ModRig r;
+  const OrderHandle h = r.open_order();
+  auto first = r.approval(h, kRepriced);
+  auto second = r.approval(h, ModifyRequest{.price = Price::from_units(1'020'000)});
+  ASSERT_TRUE(r.router.modify(h, std::move(first)));
+  const auto refused = r.router.modify(h, std::move(second));
+  ASSERT_FALSE(refused.has_value());
+  EXPECT_EQ(refused.error().code, ErrorCode::kInvalidArgument);
+  r.settle();
+  r.router.poll();
+  EXPECT_EQ(r.broker.modifies.size(), 1U);
+  // A fresh approval can't be made for it either: the gate refuses a modify while one is out.
+  const risk::RiskGate gate = risk::RiskGate::create({}, r.clock).value();
+  risk::GateContext ctx;
+  EXPECT_FALSE(gate.evaluate_modify(ctx, r.oms.order(h), kRepriced).approved.has_value());
+}
+
+TEST(ModifyRouter, ASecondModifyAfterTheAnswerIsAccepted) {
+  ModRig r;
+  const OrderHandle h = r.open_order();
+  ASSERT_TRUE(r.modify(h, kRepriced));
+  r.settle();
+  r.router.poll();
+  ASSERT_TRUE(r.oms.apply(h, E::kModifyReject, {.reason_code = "X"}));
+  EXPECT_EQ(r.oms.order(h).details.price, Price::from_units(1'000'000));  // the reject changed nothing
+  r.router.poll();
+  ASSERT_TRUE(r.modify(h, kCut));
+  r.settle();
+  r.router.poll();
+  EXPECT_EQ(r.broker.modifies.size(), 2U);
+  EXPECT_EQ(r.oms.illegal_transitions(), 0U);
+}
+
+TEST(ModifyRouter, AModifyOfASentOrderIsHeldUntilTheAckThenRecordedThenSent) {
+  ModRig r;
+  const OrderHandle h = r.sent_order();
+  ASSERT_EQ(r.oms.order(h).status, kSent);
+  const std::size_t before = r.sink.events.size();
+  ASSERT_TRUE(r.modify(h, kRepriced));
+  EXPECT_EQ(r.sink.events.size(), before);  // nothing recorded: SENT has no modify transition
+  EXPECT_EQ(r.router.modifies_queued(), 1U);
+  r.router.poll();
+  r.router.poll();
+  EXPECT_TRUE(r.broker.modifies.empty());
+  EXPECT_EQ(r.sink.events.size(), before);
+
+  ASSERT_TRUE(r.oms.apply(h, E::kBrokerAck, {.broker_order_id = "B1"}));
+  r.settle();
+  r.router.poll();  // records it
+  EXPECT_EQ(r.oms.order(h).status, kModifyPending);
+  EXPECT_TRUE(r.broker.modifies.empty());  // and waits for it to be durable
+  r.settle();
+  r.router.poll();
+  ASSERT_EQ(r.broker.modifies.size(), 1U);
+  EXPECT_EQ(r.oms.illegal_transitions(), 0U);
+}
+
+TEST(ModifyRouter, AHeldModifyIsDroppedIfTheOrderEndsBeforeTheAck) {
+  ModRig r;
+  const OrderHandle h = r.sent_order();
+  ASSERT_TRUE(r.modify(h, kRepriced));
+  ASSERT_TRUE(r.oms.apply(h, E::kBrokerReject, {.reason_code = "RMS"}));
+  r.router.poll();
+  EXPECT_EQ(r.router.modifies_queued(), 0U);
+  EXPECT_EQ(r.router.modifies_dropped(), 1U);
+  EXPECT_TRUE(r.broker.modifies.empty());
+  EXPECT_EQ(r.oms.illegal_transitions(), 0U);
+}
+
+TEST(ModifyRouter, AHeldModifyThatWaitsPastTheQueueAgeIsDroppedNotSent) {
+  ModRig r;
+  const OrderHandle h = r.sent_order();
+  ASSERT_TRUE(r.modify(h, kRepriced));
+  r.clock.advance(kDefaultQueueMaxAge + 1);
+  ASSERT_TRUE(r.oms.apply(h, E::kBrokerAck, {.broker_order_id = "B1"}));
+  r.settle();
+  r.router.poll();
+  r.settle();
+  r.router.poll();
+  EXPECT_TRUE(r.broker.modifies.empty());
+  EXPECT_EQ(r.router.modifies_dropped(), 1U);
+  EXPECT_EQ(r.oms.order(h).status, kOpen);
+}
+
+TEST(ModifyRouter, ARecordedModifyThatWaitsPastTheQueueAgeIsRejectedInTheLogAndNeverSent) {
+  ModRig r;
+  const OrderHandle h = r.open_order();
+  ASSERT_TRUE(r.modify(h, kRepriced));
+  r.clock.advance(kDefaultQueueMaxAge + 1);  // never durable
+  r.router.poll();
+  EXPECT_TRUE(r.broker.modifies.empty());
+  EXPECT_EQ(r.oms.order(h).status, kOpen);
+  EXPECT_EQ(r.sink.events.back().reason_code.view(), kModifyExpiredInQueue);
+  EXPECT_EQ(r.oms.order(h).details.price, Price::from_units(1'000'000));
+  r.settle();
+  r.router.poll();
+  EXPECT_TRUE(r.broker.modifies.empty());
+  EXPECT_EQ(r.oms.illegal_transitions(), 0U);
+}
+
+TEST(ModifyRouter, AnOutageRefusesAQtyRaiseAndAPriceChangeButTakesACut) {
+  ModRig r;
+  const OrderHandle h = r.open_order();
+  auto raise = r.approval(h, kRaise);
+  auto price = r.approval(h, kRepriced);
+  auto cut = r.approval(h, kCut);
+  r.sink.is_healthy = false;
+  const auto up = r.router.modify(h, std::move(raise));
+  ASSERT_FALSE(up.has_value());
+  EXPECT_EQ(up.error().code, ErrorCode::kOrderLogUnavailable);
+  const auto moved = r.router.modify(h, std::move(price));
+  ASSERT_FALSE(moved.has_value());
+  EXPECT_EQ(moved.error().code, ErrorCode::kOrderLogUnavailable);
+  EXPECT_EQ(r.sink.outage_refusals.size(), 2U);
+  EXPECT_EQ(r.oms.order(h).status, kOpen);
+  EXPECT_EQ(r.router.modifies_queued(), 0U);
+
+  ASSERT_TRUE(r.router.modify(h, std::move(cut)));  // a cut only reduces: it goes in, and waits
+  r.settle();
+  r.router.poll();
+  EXPECT_TRUE(r.broker.modifies.empty());  // persist before send: nothing goes while the log is down
+  r.sink.is_healthy = true;
+  r.router.poll();
+  ASSERT_EQ(r.broker.modifies.size(), 1U);
+  EXPECT_EQ(r.broker.modifies[0], kCut);
+}
+
+TEST(ModifyRouter, ARequestTheSinkCouldNotTakeIsNeverSent) {
+  ModRig r;
+  const OrderHandle h = r.open_order();
+  auto approval = r.approval(h, kRepriced);
+  r.sink.full = true;
+  const auto result = r.router.modify(h, std::move(approval));
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().code, ErrorCode::kCapacityExceeded);
+  EXPECT_EQ(r.router.modifies_queued(), 0U);
+  EXPECT_EQ(r.oms.order(h).status, kOpen);
+  r.sink.full = false;
+  r.settle();
+  r.router.poll();
+  EXPECT_TRUE(r.broker.modifies.empty());
+}
+
+TEST(ModifyRouter, AHeldModifyWhoseRecordCantBeWrittenIsNotSentUntilItIs) {
+  ModRig r;
+  const OrderHandle h = r.sent_order();
+  ASSERT_TRUE(r.modify(h, kRepriced));
+  ASSERT_TRUE(r.oms.apply(h, E::kBrokerAck, {.broker_order_id = "B1"}));
+  r.settle();
+  r.sink.full = true;
+  for (int i = 0; i < 3; ++i) {
+    r.router.poll();
+  }
+  EXPECT_TRUE(r.broker.modifies.empty());
+  EXPECT_EQ(r.oms.order(h).status, kOpen);
+  EXPECT_EQ(r.router.modifies_queued(), 1U);
+  r.sink.full = false;
+  r.router.poll();  // recorded
+  r.settle();
+  r.router.poll();
+  EXPECT_EQ(r.broker.modifies.size(), 1U);
+}
+
+TEST(ModifyRouter, ARefusedOrUnhealthyLogNeverLetsAModifyOut) {
+  ModRig r;
+  const OrderHandle h = r.open_order();
+  ASSERT_TRUE(r.modify(h, kCut));
+  r.sink.is_healthy = false;
+  r.settle();
+  for (int i = 0; i < 3; ++i) {
+    r.router.poll();
+  }
+  EXPECT_TRUE(r.broker.modifies.empty());
+}
+
+TEST(ModifyRouter, NothingIsAcceptedForAnOrderThatHasEndedOrIsEnding) {
+  ModRig r;
+  const OrderHandle live = r.open_order();
+  auto approval = r.approval(live, kRepriced);
+  auto approval2 = r.approval(live, kRepriced);
+  ASSERT_TRUE(r.router.cancel(live));
+  EXPECT_EQ(r.oms.order(live).status, kCancelPending);
+  EXPECT_EQ(r.router.modify(live, std::move(approval)).error().code, ErrorCode::kInvalidArgument);
+  ASSERT_TRUE(r.oms.apply(live, E::kCancelConfirm));
+  EXPECT_EQ(r.router.modify(live, std::move(approval2)).error().code, ErrorCode::kInvalidArgument);
+  EXPECT_EQ(r.router.modifies_queued(), 0U);
+  r.settle();
+  r.router.poll();
+  EXPECT_TRUE(r.broker.modifies.empty());
+  EXPECT_EQ(r.oms.illegal_transitions(), 0U);
+}
+
+TEST(ModifyRouter, ACancelWaitingForATokenBlocksAModify) {
+  ModRig r;
+  const OrderHandle h = r.open_order();
+  auto approval = r.approval(h, kRepriced);
+  r.broker.busy = true;  // the cancel stays queued in the router
+  ASSERT_TRUE(r.router.cancel(h));
+  EXPECT_EQ(r.router.cancels_queued(), 1U);
+  EXPECT_EQ(r.router.modify(h, std::move(approval)).error().code, ErrorCode::kInvalidArgument);
+}
+
+TEST(ModifyRouter, ACancelBeforeTheModifyIsSentWithdrawsItAndGoesAhead) {
+  ModRig r;
+  const OrderHandle h = r.open_order();
+  ASSERT_TRUE(r.modify(h, kRaise));
+  ASSERT_EQ(r.oms.order(h).status, kModifyPending);
+  EXPECT_EQ(r.oms.order(h).details.qty, 20);  // the higher, while the modify is out
+  ASSERT_TRUE(r.router.cancel(h));
+  EXPECT_EQ(r.oms.order(h).status, kCancelPending);
+  EXPECT_EQ(r.oms.order(h).details.qty, 10);  // back to what it was
+  EXPECT_FALSE(r.oms.order(h).modify_out);
+  ASSERT_EQ(r.broker.cancels.size(), 1U);
+  r.settle();
+  r.router.poll();
+  EXPECT_TRUE(r.broker.modifies.empty());  // never sent
+  EXPECT_EQ(r.router.modifies_dropped(), 1U);
+  // The log shows the withdrawal, then the cancel request.
+  const auto& ev = r.sink.events;
+  ASSERT_GE(ev.size(), 3U);
+  EXPECT_EQ(ev[ev.size() - 2].reason_code.view(), kModifyWithdrawn);
+  EXPECT_EQ(ev[ev.size() - 2].to, kOpen);
+  EXPECT_EQ(ev.back().to, kCancelPending);
+  ASSERT_TRUE(r.oms.apply(h, E::kCancelConfirm));
+  EXPECT_EQ(r.oms.illegal_transitions(), 0U);
+}
+
+TEST(ModifyRouter, ACancelAllWithdrawsEveryUnsentModify) {
+  ModRig r;
+  const OrderHandle a = r.open_order(10, "client-a");
+  const OrderHandle b = r.sent_order();
+  ASSERT_TRUE(r.modify(a, kRepriced));
+  ASSERT_TRUE(r.modify(b, kRepriced));  // held, not recorded
+  const auto out = r.router.cancel_all();
+  EXPECT_EQ(out.asked, 2U);
+  EXPECT_EQ(r.router.modifies_dropped(), 2U);
+  r.settle();
+  r.router.poll();
+  EXPECT_TRUE(r.broker.modifies.empty());
+  EXPECT_EQ(r.oms.illegal_transitions(), 0U);
+}
+
+TEST(ModifyRouter, ACancelAfterTheModifyIsSentIsRecordedAsARequestAndTheModifyStaysOut) {
+  ModRig r;
+  const OrderHandle h = r.open_order();
+  ASSERT_TRUE(r.modify(h, kRepriced));
+  r.settle();
+  r.router.poll();
+  ASSERT_EQ(r.broker.modifies.size(), 1U);
+  ASSERT_TRUE(r.router.cancel(h));
+  EXPECT_EQ(r.oms.order(h).status, kCancelPending);  // ADR-029: recorded from MODIFY_PENDING
+  EXPECT_EQ(r.sink.events.back().from, kModifyPending);
+  EXPECT_EQ(r.sink.events.back().to, kCancelPending);
+  EXPECT_TRUE(r.oms.order(h).modify_out);
+  ASSERT_EQ(r.broker.cancels.size(), 1U);
+  EXPECT_EQ(r.router.modifies_dropped(), 0U);  // not withdrawn: the broker has it
+  // The broker applied the modify, then the cancel.
+  ASSERT_TRUE(r.oms.apply(h, E::kModifyConfirm));
+  EXPECT_EQ(r.oms.order(h).status, kCancelPending);
+  EXPECT_EQ(r.oms.order(h).details.price, kRepriced.price);
+  ASSERT_TRUE(r.oms.apply(h, E::kCancelConfirm));
+  EXPECT_EQ(r.oms.order(h).status, kCancelled);
+  r.router.poll();
+  EXPECT_EQ(r.router.modifies_queued(), 0U);
+  EXPECT_EQ(r.oms.illegal_transitions(), 0U);
+}
+
+TEST(ModifyRouter,
+     ACancelRefusedWhileTheModifyIsUnansweredGoesBackToModifyPendingAndTheOrderIsModifiableAfter) {
+  ModRig r;
+  const OrderHandle h = r.open_order();
+  ASSERT_TRUE(r.modify(h, kRepriced));
+  r.settle();
+  r.router.poll();
+  ASSERT_TRUE(r.router.cancel(h));
+  ASSERT_TRUE(r.oms.apply(h, E::kCancelReject));
+  EXPECT_EQ(r.oms.order(h).status, kModifyPending);
+  ASSERT_TRUE(r.oms.apply(h, E::kModifyConfirm));
+  EXPECT_EQ(r.oms.order(h).status, kOpen);
+  r.router.poll();
+  ASSERT_TRUE(r.modify(h, kCut));  // a refused cancel leaves no mark that blocks it
+  EXPECT_EQ(r.oms.illegal_transitions(), 0U);
+}
+
+TEST(ModifyRouter, ACancelAllRecordsARequestForEveryOrderWithAModifyOut) {
+  ModRig r;
+  const OrderHandle sent_modify = r.open_order(10, "client-a");    // modify at the broker
+  const OrderHandle queued_modify = r.open_order(10, "client-b");  // modify recorded, not sent
+  const OrderHandle fresh = r.sent_order();
+  ASSERT_TRUE(r.modify(sent_modify, kRepriced));
+  r.settle();
+  r.router.poll();
+  ASSERT_EQ(r.broker.modifies.size(), 1U);
+  ASSERT_TRUE(r.modify(queued_modify, kRepriced));  // not durable: not sent
+  ASSERT_TRUE(r.modify(fresh, kCut));               // held for the ack
+  const auto out = r.router.cancel_all();
+  EXPECT_EQ(out.asked, 3U);
+  EXPECT_EQ(r.oms.order(sent_modify).status, kCancelPending);  // the modify stays out
+  EXPECT_TRUE(r.oms.order(sent_modify).modify_out);
+  EXPECT_EQ(r.oms.order(queued_modify).status, kCancelPending);  // withdrawn first, never sent
+  EXPECT_FALSE(r.oms.order(queued_modify).modify_out);
+  EXPECT_EQ(r.broker.modifies.size(), 1U);
+  EXPECT_EQ(r.oms.order(fresh).status, kSent);
+  r.settle();
+  r.router.poll();
+  EXPECT_EQ(r.broker.modifies.size(), 1U);
+  EXPECT_EQ(r.oms.illegal_transitions(), 0U);
+}
+
+TEST(ModifyRouter, ASecondModifyRightAfterTheAnswerNeedsNoPollInBetween) {
+  ModRig r;
+  const OrderHandle h = r.open_order();
+  auto first = r.approval(h, kRepriced);
+  ASSERT_TRUE(r.router.modify(h, std::move(first)));
+  r.settle();
+  r.router.poll();
+  ASSERT_EQ(r.broker.modifies.size(), 1U);
+  ASSERT_TRUE(r.oms.apply(h, E::kModifyConfirm));  // the answer arrives; nobody polls
+  ASSERT_TRUE(r.modify(h, ModifyRequest{.price = Price::from_units(1'020'000)}).has_value());
+  r.settle();
+  r.router.poll();
+  EXPECT_EQ(r.broker.modifies.size(), 2U);
+  ASSERT_TRUE(r.oms.apply(h, E::kModifyConfirm));
+  EXPECT_EQ(r.oms.order(h).details.price, Price::from_units(1'020'000));
+  r.router.poll();
+  EXPECT_EQ(r.router.modifies_queued(), 0U);
+  EXPECT_EQ(r.oms.illegal_transitions(), 0U);
+}
+
+TEST(ModifyRouter, ACancelThatCantWithdrawTheModifyForAFullSinkStillGoesAndTheWithdrawalRetries) {
+  ModRig r;
+  const OrderHandle h = r.open_order();
+  ASSERT_TRUE(r.modify(h, kRepriced));
+  r.sink.full = true;
+  ASSERT_TRUE(r.router.cancel(h));  // nothing waits on the log
+  EXPECT_EQ(r.broker.cancels.size(), 1U);
+  EXPECT_EQ(r.oms.order(h).status, kModifyPending);  // the withdrawal wasn't recorded
+  r.settle();
+  r.router.poll();
+  EXPECT_TRUE(r.broker.modifies.empty());
+  r.sink.full = false;
+  r.router.poll();  // retried
+  EXPECT_FALSE(r.oms.order(h).modify_out);
+  EXPECT_EQ(r.oms.order(h).status, kOpen);
+  EXPECT_TRUE(r.broker.modifies.empty());
+  EXPECT_EQ(r.oms.illegal_transitions(), 0U);
+}
+
+TEST(ModifyRouter, AFillDuringModifyPendingThatCompletesTheOldQtyWithdrawsARaise) {
+  ModRig r;
+  const OrderHandle h = r.open_order();
+  ASSERT_TRUE(r.modify(h, kRaise));
+  ASSERT_TRUE(r.oms.apply(h, E::kFill, {.fill_qty = 10, .fill_price = Price::from_units(1'000'000)}));
+  EXPECT_EQ(r.oms.order(h).status, kPartiallyFilled);  // 10 of the raised 20
+  r.settle();
+  r.router.poll();
+  EXPECT_TRUE(r.broker.modifies.empty());  // the order is complete at the broker: nothing to change
+  EXPECT_EQ(r.oms.order(h).status, kFilled);
+  EXPECT_EQ(r.oms.order(h).details.qty, 10);
+  EXPECT_FALSE(r.oms.order(h).modify_out);
+  EXPECT_EQ(r.sink.events.back().reason_code.view(), kModifyTooLate);
+  EXPECT_EQ(r.oms.illegal_transitions(), 0U);
+}
+
+TEST(ModifyRouter, AFillDuringModifyPendingThatLeavesLessThanTheCutWithdrawsIt) {
+  ModRig r;
+  const OrderHandle h = r.open_order();
+  ASSERT_TRUE(r.modify(h, kCut));  // to 6
+  ASSERT_TRUE(r.oms.apply(h, E::kPartialFill, {.fill_qty = 7, .fill_price = Price::from_units(1'000'000)}));
+  r.settle();
+  r.router.poll();
+  EXPECT_TRUE(r.broker.modifies.empty());
+  EXPECT_EQ(r.oms.order(h).status, kPartiallyFilled);
+  EXPECT_FALSE(r.oms.order(h).modify_out);
+  EXPECT_EQ(r.oms.illegal_transitions(), 0U);
+}
+
+TEST(ModifyRouter, APartialFillWhileTheModifyIsAtTheBrokerLeavesItsAnswerLegal) {
+  ModRig r;
+  const OrderHandle h = r.open_order();
+  ASSERT_TRUE(r.modify(h, kRepriced));
+  r.settle();
+  r.router.poll();
+  ASSERT_EQ(r.broker.modifies.size(), 1U);
+  ASSERT_TRUE(r.oms.apply(h, E::kPartialFill, {.fill_qty = 4, .fill_price = Price::from_units(1'000'000)}));
+  EXPECT_EQ(r.oms.order(h).status, kPartiallyFilled);
+  ASSERT_TRUE(r.oms.apply(h, E::kModifyConfirm));  // the answer after the fill
+  EXPECT_EQ(r.oms.order(h).status, kPartiallyFilled);
+  EXPECT_EQ(r.oms.order(h).details.price, kRepriced.price);
+  EXPECT_FALSE(r.oms.order(h).modify_out);
+  EXPECT_EQ(r.oms.illegal_transitions(), 0U);
+}
+
+TEST(ModifyRouter, AModifyUsesTheAccountsSendBudget) {
+  SimClock clock{1'000};
+  LaggingSink sink;
+  FakeBroker broker;
+  const testing::FixedSendLimits limits{1};  // one a second
+  Oms oms{sink, clock, 8};
+  OrderRouter router{oms, sink, broker, Venue::kPaper, {.tag_limit = kTagLimit, .capacity = 8}, limits};
+  const OrderHandle h = oms.create(order_of(10)).value();
+  ASSERT_TRUE(router.submit(h, testing::approve(oms.order(h).details, clock)));
+  sink.durable_count = sink.events.size();
+  ASSERT_EQ(router.poll(), 1U);  // takes the second's token
+  ASSERT_TRUE(oms.apply(h, E::kBrokerAck, {.broker_order_id = "B1"}));
+  sink.durable_count = sink.events.size();
+  ASSERT_TRUE(router.modify(h, testing::approve_modify(oms.order(h), kRepriced, clock)));
+  sink.durable_count = sink.events.size();
+  router.poll();
+  EXPECT_TRUE(broker.modifies.empty());  // no token yet
+  clock.advance(kNanosPerSecond);
+  router.poll();
+  EXPECT_EQ(broker.modifies.size(), 1U);
+  EXPECT_EQ(oms.illegal_transitions(), 0U);
+}
+
+TEST(ModifyRouter, ABusyAdapterIsRetriedAndSendsNothingMeanwhile) {
+  ModRig r;
+  const OrderHandle h = r.open_order();
+  ASSERT_TRUE(r.modify(h, kRepriced));
+  r.settle();
+  r.broker.busy = true;
+  r.router.poll();
+  EXPECT_TRUE(r.broker.modifies.empty());
+  EXPECT_EQ(r.router.modifies_sent(), 0U);
+  r.broker.busy = false;
+  r.router.poll();
+  EXPECT_EQ(r.broker.modifies.size(), 1U);
+}
+
+TEST(ModifyRouter, AStaleApprovalIsRefusedAndRecordsNothing) {
+  ModRig r;
+  const OrderHandle h = r.open_order();
+  auto approval = r.approval(h, kRepriced);
+  r.clock.advance(kDefaultApprovalMaxAge + 1);
+  const std::size_t before = r.sink.events.size();
+  const auto result = r.router.modify(h, std::move(approval));
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().code, ErrorCode::kApprovalStale);
+  EXPECT_EQ(r.sink.events.size(), before);
+  EXPECT_EQ(r.oms.order(h).status, kOpen);
+}
+
+TEST(ModifyRouter, AnOrderWhoseCancelTheBrokerRefusedCanBeModifiedAgain) {
+  ModRig r;
+  const OrderHandle h = r.open_order();
+  auto approval = r.approval(h, kRepriced);
+  ASSERT_TRUE(r.router.cancel(h));
+  ASSERT_EQ(r.oms.order(h).status, kCancelPending);
+  ASSERT_TRUE(r.oms.apply(h, E::kCancelReject));  // the broker refused it: the order works on
+  ASSERT_EQ(r.oms.order(h).status, kOpen);
+  ASSERT_TRUE(r.router.modify(h, std::move(approval)).has_value());
+  r.settle();
+  r.router.poll();
+  EXPECT_EQ(r.broker.modifies.size(), 1U);
+  EXPECT_EQ(r.oms.illegal_transitions(), 0U);
+}
+
+TEST(ModifyRouter, ACancelThatWasNeverRecordedStillBlocksAModify) {
+  ModRig r;
+  const OrderHandle h = r.open_order();
+  auto approval = r.approval(h, kRepriced);
+  r.sink.full = true;  // the cancel goes to the broker but CANCEL_REQUEST can't be recorded
+  ASSERT_TRUE(r.router.cancel(h));
+  ASSERT_EQ(r.oms.order(h).status, kOpen);
+  r.sink.full = false;
+  EXPECT_EQ(r.router.modify(h, std::move(approval)).error().code, ErrorCode::kInvalidArgument);
+}
+
+// ADR-029 amendment: the cancel-asked flag clears on the broker's refusal, also when the request was never
+// recorded (a full sink), so the order can be modified again; the refusal is recorded and the status stays.
+TEST(ModifyRouter, ACancelRefusedAfterItsRequestCouldntBeRecordedLetsTheOrderBeModifiedAgain) {
+  ModRig r;
+  const OrderHandle h = r.open_order();
+  auto approval = r.approval(h, kRepriced);
+  r.sink.full = true;
+  ASSERT_TRUE(r.router.cancel(h));
+  r.sink.full = false;
+  ASSERT_EQ(r.oms.order(h).status, kOpen);
+  EXPECT_EQ(r.oms.apply(h, E::kCancelReject, {.reason_code = "TOO_LATE"}), kOpen);
+  EXPECT_EQ(r.sink.events.back().from, kOpen);
+  ASSERT_TRUE(r.router.modify(h, std::move(approval)).has_value());
+  r.settle();
+  r.router.poll();
+  EXPECT_EQ(r.broker.modifies.size(), 1U);
+  EXPECT_EQ(r.oms.illegal_transitions(), 0U);
+}
+
+// P1-b: a fill moved the order off CANCEL_PENDING, but the cancel is still asked: no modify until the broker
+// answers it. A refusal then clears it and the order (PARTIALLY_FILLED) can be modified again.
+TEST(ModifyRouter, ARecordedCancelThenAFillStillBlocksAModifyUntilTheBrokerRefusesTheCancel) {
+  ModRig r;
+  const OrderHandle h = r.open_order();
+  ASSERT_TRUE(r.router.cancel(h));
+  ASSERT_EQ(r.oms.order(h).status, kCancelPending);
+  ASSERT_EQ(r.oms.apply(h, E::kPartialFill, {.fill_qty = 4, .fill_price = Price::from_units(1'000'000)}),
+            kPartiallyFilled);
+  EXPECT_EQ(r.modify(h, kRepriced).error().code, ErrorCode::kInvalidArgument);
+  EXPECT_EQ(r.router.modifies_queued(), 0U);
+  EXPECT_EQ(r.oms.apply(h, E::kCancelReject, {.reason_code = "TOO_LATE"}), kPartiallyFilled);
+  ASSERT_TRUE(r.modify(h, kRepriced).has_value());
+  r.settle();
+  r.router.poll();
+  EXPECT_EQ(r.broker.modifies.size(), 1U);
+  EXPECT_EQ(r.oms.illegal_transitions(), 0U);
+}
+
+TEST(ModifyRouter, AStaleModifyApprovalIsCountedApartFromStaleOrders) {
+  ModRig r;
+  const OrderHandle h = r.open_order();
+  auto approval = r.approval(h, kRepriced);
+  r.clock.advance(kDefaultApprovalMaxAge + 1);
+  ASSERT_EQ(r.router.modify(h, std::move(approval)).error().code, ErrorCode::kApprovalStale);
+  EXPECT_EQ(r.router.stale_modify_approvals(), 1U);
+  EXPECT_EQ(r.router.stale_approvals(), 0U);
+}
+
+TEST(ModifyRouter, AnApprovalForAnotherOrderOrAnotherStateOrASpentOneIsRefused) {
+  ModRig r;
+  const OrderHandle a = r.open_order(10, "client-a");
+  const OrderHandle b = r.open_order(10, "client-b");
+  // For a, handed to b.
+  EXPECT_EQ(r.router.modify(b, r.approval(a, kRepriced)).error().code, ErrorCode::kInvalidArgument);
+  // For a at a different price than the one the order has now.
+  auto approval = r.approval(a, kRepriced);
+  auto moved = std::move(approval);
+  // NOLINTNEXTLINE(bugprone-use-after-move): the point: a spent approval
+  EXPECT_EQ(r.router.modify(a, std::move(approval)).error().code, ErrorCode::kInvalidArgument);  // spent
+  EXPECT_TRUE(moved.order().price.has_value());
+  EXPECT_EQ(r.router.modify(99, r.approval(a, kRepriced)).error().code, ErrorCode::kInvalidArgument);
+  EXPECT_EQ(r.router.modifies_queued(), 0U);
+  EXPECT_EQ(r.oms.order(a).status, kOpen);
+}
+
+TEST(ModifyRouter, ARestoredOrderIsNotModifiedUntilReconciled) {
+  ModRig r;
+  const OrderHandle h = r.restored(kOpen);
+  oms::Order shadow = r.oms.order(h);
+  shadow.needs_reconcile = false;  // an approval can only be had for an order that looks working
+  auto approval = testing::approve_modify(shadow, kRepriced, r.clock);
+  EXPECT_EQ(r.router.modify(h, std::move(approval)).error().code, ErrorCode::kInvalidArgument);
+  ASSERT_TRUE(r.oms.confirm_reconciled(h));
+  EXPECT_TRUE(r.router.modify(h, testing::approve_modify(r.oms.order(h), kRepriced, r.clock)));
+}
+
+TEST(ModifyRouter, ASliceChildIsNotModified) {
+  ModRig r;
+  RecoveredOrder rec{.details = order_of(10)};
+  rec.details.slice_parent = SliceParent{.id = Uuid{}, .qty = 30};
+  rec.status = kOpen;
+  rec.seq = 3;
+  const OrderHandle h = r.oms.restore(rec).value();
+  ASSERT_TRUE(r.oms.confirm_reconciled(h));
+  oms::Order plain = r.oms.order(h);
+  plain.details.slice_parent.reset();  // the gate refuses a slice child too: approve a lookalike
+  auto approval = testing::approve_modify(plain, kRepriced, r.clock);
+  const auto result = r.router.modify(h, std::move(approval));
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().code, ErrorCode::kInvalidArgument);
+  EXPECT_EQ(r.router.modifies_queued(), 0U);
 }
 
 }  // namespace

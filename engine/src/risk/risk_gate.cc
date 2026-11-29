@@ -23,6 +23,22 @@ constexpr bool in_chain(RuleCode code) noexcept {
   return n >= 1 && n <= kRuleCount;
 }
 
+// What a modify must be before the rules look at it: a change, to an order that can still be changed.
+bool modifiable(const oms::Order& order, const ModifyRequest& request) noexcept {
+  using oms::OrderStatus;
+  const oms::OrderDetails& live = order.details;
+  const bool working = order.status == OrderStatus::kSent || order.status == OrderStatus::kOpen ||
+                       order.status == OrderStatus::kPartiallyFilled;
+  const bool changes = (request.qty != 0 && request.qty != live.qty) ||
+                       (request.price.has_value() && request.price != live.price) ||
+                       (request.trigger.has_value() && request.trigger != live.trigger_price);
+  // A qty at or below what has filled would leave nothing to work: that is a cancel. A slice child isn't
+  // modified for now. One modify at a time, and not before a restored order has been reconciled.
+  const bool qty_ok = request.qty >= 0 && (request.qty == 0 || request.qty > order.filled_qty);
+  return working && changes && qty_ok && !order.modify_out && !order.needs_reconcile &&
+         !live.slice_parent.has_value() && !live.slice.sliced();
+}
+
 }  // namespace
 
 std::string_view code_text(RuleCode code) noexcept {
@@ -107,13 +123,57 @@ RiskGate::Direction RiskGate::direction(const GateContext& ctx, const oms::Order
   return out;
 }
 
+// D-59. Direction of a modify:
+//  - a qty increase is opening if the increase is opening by D-29;
+//  - a price or trigger change is opening if the order itself is (D-29);
+//  - a qty decrease alone is neither, so it is reducing.
+// With no positions loaded nothing is known, so a modify is opening, as an order is (D-27).
+//
+// What "the order itself" and "the increase" are depends on whether the book's working totals count this
+// order. Nothing feeds them yet (ScopeBook::add_working has no caller until M2.6), so the order is not in
+// them: judging only the change would read a price move on an opening order as reducing and miss a flip made
+// by a raise. So until the book counts the order, the order's own remaining quantity (qty less fills) is what
+// is judged, which is exact while the working totals are empty. The book counts it when its same-side working
+// total is at least the remainder; then only the change is judged (D-29 with the increase as the quantity,
+// and with none added for a price move), so the order isn't counted twice.
+// TODO(M2.6): once working totals are fed from the OMS the "not counted" branch is dead: switch to judging
+// the change alone and delete it. tests/modify_gate_test.cc keeps both behaviours (seeded and unseeded), and
+// a trailing stop that exactly closes the position must never be refused.
+RiskGate::Direction RiskGate::modify_direction(const GateContext& ctx, const oms::Order& order,
+                                               const ModifyRequest& request) noexcept {
+  if (ctx.scopes == nullptr || !ctx.scopes->positions_loaded()) {
+    return {};
+  }
+  const oms::OrderDetails& live = order.details;
+  const std::int64_t remaining = std::int64_t{live.qty} - order.filled_qty;
+  const Position* p = ctx.scopes->position(LimitScope::kAccount, live.account_id, live.instrument_id);
+  std::int64_t working = 0;
+  if (p != nullptr) {
+    working = live.side == oms::Side::kBuy ? p->working_buy : p->working_sell;
+  }
+  const bool counted = remaining <= working;
+  oms::OrderDetails probe = live;
+  bool opening = false;
+  if (request.qty > live.qty) {
+    probe.qty = counted ? request.qty - live.qty : request.qty - order.filled_qty;
+    opening = direction(ctx, probe).opening;
+  }
+  const bool repriced = (request.price.has_value() && request.price != live.price) ||
+                        (request.trigger.has_value() && request.trigger != live.trigger_price);
+  if (!opening && repriced) {
+    probe.qty = counted ? 0 : static_cast<std::int32_t>(remaining);
+    opening = direction(ctx, probe).opening;
+  }
+  return {.opening = opening};
+}
+
 bool RiskGate::reduces(const GateContext& ctx, const oms::OrderDetails& order) noexcept {
   return !direction(ctx, order).opening;
 }
 
 template <class Out>
-GateFacts RiskGate::run_chain(GateContext& ctx, const oms::OrderDetails& order, bool parent_check,
-                              Out& out) const noexcept {
+GateFacts RiskGate::run_chain(GateContext& ctx, const oms::OrderDetails& order, Mode mode,
+                              const Direction& way, Out& out) const noexcept {
   const Nanos start = clock_->now();
   const Nanos started = clock_->monotonic();
   if (ctx.pause.observe(start, started)) {
@@ -122,15 +182,16 @@ GateFacts RiskGate::run_chain(GateContext& ctx, const oms::OrderDetails& order, 
   out.stamp.ruleset_version = ctx.limits.version;
   out.stamp.ts = start;
   out.stamp.monotonic = started;
-  const Direction way = direction(ctx, order);
-  out.flip_close_qty = way.flip_close_qty;
+  if constexpr (requires { out.flip_close_qty; }) {
+    out.flip_close_qty = way.flip_close_qty;
+  }
   const GateFacts facts{
       .now = start,
       .monotonic = started,
       .opening = way.opening,
       .instrument = ctx.instruments != nullptr ? ctx.instruments->find(order.instrument_id) : nullptr,
       .account = std::as_const(ctx).accounts.find(order.account_id),
-      .sliced_parent = parent_check};
+      .sliced_parent = mode.parent_check};
 
   if (order.is_paper.live() && !complete()) {
     out.rejection = RuleResult{.code = RuleCode::kLiveDisabled, .verdict = Verdict::kReject};
@@ -139,7 +200,7 @@ GateFacts RiskGate::run_chain(GateContext& ctx, const oms::OrderDetails& order, 
     if (out.rejection.has_value()) {
       break;
     }
-    if (!applies(rule.code, facts.opening) || (parent_check && rule.code == RuleCode::kOps)) {
+    if (!applies(rule.code, facts.opening) || skipped(mode, rule.code)) {
       continue;
     }
     const Outcome o = rule.eval(std::as_const(ctx), order, facts);  // pure: the check can't change ctx
@@ -162,14 +223,14 @@ GateFacts RiskGate::run_chain(GateContext& ctx, const oms::OrderDetails& order, 
 
 GateCheck RiskGate::check(GateContext& ctx, const oms::OrderDetails& order) const noexcept {
   GateCheck out;
-  static_cast<void>(run_chain(ctx, order, true, out));
+  static_cast<void>(run_chain(ctx, order, {.parent_check = true}, direction(ctx, order), out));
   out.stamp.eval_ns = clock_->monotonic() - out.stamp.monotonic;
   return out;
 }
 
 GateDecision RiskGate::evaluate(GateContext& ctx, const oms::OrderDetails& order) const noexcept {
   GateDecision out;
-  const GateFacts facts = run_chain(ctx, order, false, out);
+  const GateFacts facts = run_chain(ctx, order, {}, direction(ctx, order), out);
   if (!out.rejection.has_value()) {
     for (const Rule& rule : std::span(rules_).first(count_)) {
       if (rule.on_approved != nullptr && applies(rule.code, facts.opening)) {
@@ -180,6 +241,40 @@ GateDecision RiskGate::evaluate(GateContext& ctx, const oms::OrderDetails& order
   out.stamp.eval_ns = clock_->monotonic() - out.stamp.monotonic;
   if (!out.rejection.has_value()) {
     out.approved = ApprovedOrder(order, out.stamp);
+  }
+  return out;
+}
+
+ModifyDecision RiskGate::evaluate_modify(GateContext& ctx, const oms::Order& order,
+                                         const ModifyRequest& request) const noexcept {
+  ModifyDecision out;
+  if (!modifiable(order, request)) {
+    // Not a modify of a working order at all: refused before any rule sees it (a kill or a limit would
+    // otherwise give a reason that isn't the real one). It still says when it was decided.
+    out.stamp.ruleset_version = ctx.limits.version;
+    out.stamp.ts = clock_->now();
+    out.stamp.monotonic = clock_->monotonic();
+    out.rejection = RuleResult{.code = RuleCode::kOrderShape, .verdict = Verdict::kReject};
+    return out;
+  }
+  oms::OrderDetails after = order.details;
+  after.qty = request.qty != 0 ? request.qty : after.qty;
+  after.price = request.price.has_value() ? request.price : after.price;
+  after.trigger_price = request.trigger.has_value() ? request.trigger : after.trigger_price;
+  const Mode mode{.modify = true,
+                  .pure_cut = request.qty != 0 && request.qty < order.details.qty &&
+                              !request.price.has_value() && !request.trigger.has_value()};
+  const GateFacts facts = run_chain(ctx, after, mode, modify_direction(ctx, order, request), out);
+  if (!out.rejection.has_value()) {
+    for (const Rule& rule : std::span(rules_).first(count_)) {
+      if (rule.on_approved != nullptr && applies(rule.code, facts.opening) && !skipped(mode, rule.code)) {
+        rule.on_approved(ctx, after, facts);
+      }
+    }
+  }
+  out.stamp.eval_ns = clock_->monotonic() - out.stamp.monotonic;
+  if (!out.rejection.has_value()) {
+    out.approved = ApprovedModify(after, order.broker_order_id, request, out.stamp);
   }
   return out;
 }

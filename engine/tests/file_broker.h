@@ -43,6 +43,9 @@ class FileBroker final : public oms::IOrderSender, public oms::IBrokerOrderBook 
   }
 
   [[nodiscard]] bool cancel(const oms::Order& /*order*/) noexcept override { return true; }
+  [[nodiscard]] bool modify(const vyuha::risk::ApprovedModify& /*approved*/) noexcept override {
+    return false;
+  }
 
   [[nodiscard]] std::expected<std::vector<oms::BrokerOrderView>, Error> find_by_tag(
       std::string_view tag) override {

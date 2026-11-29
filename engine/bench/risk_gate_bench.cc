@@ -564,4 +564,41 @@ BENCHMARK_CAPTURE(BM_RiskGateRealRulesPercentiles, empty_duplicate_table, false)
 // The worst the chain can do: R-DUP scans a nearly full table, then evicts from it and adds to it.
 BENCHMARK_CAPTURE(BM_RiskGateRealRulesPercentiles, full_duplicate_table, true)->Iterations(20'000);
 
+// A modify (M2.5c1, D-59) through all 22 real rules: the worst case, a qty increase together with a price
+// change on an order that adds to the position, so rules 14-22 run on the whole post-modify order. Compare
+// with the order benchmark above: evaluate_modify shares its chain.
+void BM_RiskGateModifyRealRulesPercentiles(benchmark::State& state) {
+  BenchDesk desk;
+  vyuha::risk::ScopeBook book(desk.instruments);
+  prepare_scope_book(desk, book);
+  LateData late;
+  late.attach(desk);
+  const std::span<const Rule> rules = vyuha::risk::all_rules();
+  const auto gate = vyuha::risk::RiskGate::create(rules, desk.clock).value();
+  vyuha::oms::Order order{.details = desk.order()};
+  order.status = vyuha::oms::OrderStatus::kOpen;
+  static_cast<void>(book.add_working({.account = desk.account, .trader = desk.user},
+                                     order.details.instrument_id, order.details.side, order.details.qty));
+  const vyuha::risk::ModifyRequest request{.qty = 12, .price = vyuha::Price::from_units(1'000'500)};
+  std::vector<std::int64_t> samples;
+  samples.reserve(static_cast<std::size_t>(state.max_iterations));
+  for (auto _ : state) {
+    desk.ctx->dup.count = 0;
+    desk.ctx->accounts.find(desk.account)->ops = {};  // the budget is not what is being timed
+    const auto start = std::chrono::steady_clock::now();
+    auto decision = gate.evaluate_modify(*desk.ctx, order, request);
+    benchmark::DoNotOptimize(decision);
+    const auto end = std::chrono::steady_clock::now();
+    samples.push_back(std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count());
+    if (decision.rejection.has_value()) {
+      state.SkipWithError("the bench modify was rejected, so this isn't timing the whole chain");
+      break;
+    }
+  }
+  if (!samples.empty() && !state.skipped()) {
+    record_percentiles(state, samples);
+  }
+}
+BENCHMARK(BM_RiskGateModifyRealRulesPercentiles)->Iterations(200'000);
+
 }  // namespace
