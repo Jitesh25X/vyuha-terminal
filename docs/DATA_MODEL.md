@@ -34,7 +34,7 @@ Four stores, each with one job:
 | `fo_ban_import` | NSE F&O ban list per trade date (ADR-019) | One row per imported day (`symbols` may be empty); drives `instrument.fo_ban` on NFO derivatives |
 | `strategy`, `strategy_version`, `strategy_paper_session` | Strategy lifecycle | Live needs approval + paper sessions |
 | `order` | Current order state (projection) | Engine is the only writer |
-| `order_event` | Every state transition (event log) | `(order_id, seq)` unique; payload has gate stamp |
+| `order_event` | Every state transition (event log) | `(order_id, seq)` unique; payload has gate stamp. Who ended a cancelled order is in `reason_code`: `CANCEL_REQUESTED` (a trader or the kill switch asked), `BROKER_CANCEL` or the broker's own reason such as `IOC_REMAINDER` (nobody asked); a refused cancel is `CANCEL_REJECTED` unless the broker gave a reason (ADR-029). Rows written before M2.5c1 have no reason on these, so for them a NULL can mean either |
 | `fill` | Executions | Unique `(account_id, broker_trade_id)`; costs breakdown JSON |
 | `position_eod` | EOD reconciled snapshot | `reconciled=false` → alert |
 | `risk_limit` | Limit catalogue values by scope | Keys in `RISK_ENGINE.md §2`. Desk defaults are seeded by migration 000011; a seeded row has `updated_by` NULL until a user edits it, and only a desk row may (constraint `risk_limit_updated_by_seed_only`) |

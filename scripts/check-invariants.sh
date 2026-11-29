@@ -72,6 +72,10 @@ check "engine: no double/float prices in oms/risk/broker" \
 check "engine: ApprovedOrder's only friend is RiskGate" \
   "tg -nE '^[[:space:]]*friend[[:space:]]' -- engine/include/vyuha/risk/approved_order.h | grep -v 'friend class RiskGate;'"
 
+# D-59: a modify is gated like an order. ApprovedModify is built exactly like ApprovedOrder.
+check "engine: ApprovedModify's only friend is RiskGate" \
+  "tg -nE '^[[:space:]]*friend[[:space:]]' -- engine/include/vyuha/risk/approved_modify.h | grep -v 'friend class RiskGate;'"
+
 # D-23 and D-24: the kill-generated source only from the kill-switch code, a slice intent only from the slicer.
 check "engine: Source's only friend is KillSwitch and SliceIntent's only friend is FreezeSlicer" \
   "tg -nE '^[[:space:]]*friend[[:space:]]' -- engine/include/vyuha/oms/oms.h | grep -vE 'friend class (risk::KillSwitch|FreezeSlicer);|friend bool operator=='"
@@ -84,6 +88,9 @@ check "engine: no cast or byte copy makes a Source or SliceIntent" \
 # in that file that also carries the marker is skipped, so a real violation elsewhere in it is still caught.
 check "engine: no cast or byte copy makes an ApprovedOrder" \
   "tg -InE '(reinterpret_cast|bit_cast|const_cast|memcpy|memmove|start_lifetime_as)[^;]*ApprovedOrder' -- engine/src engine/include engine/tests engine/bindings engine/bench | grep -vE '^engine/tests/compile_fail\.cc:[0-9]+:.*// invariant-allow: compile-fail fixture\$'"
+
+check "engine: no cast or byte copy makes an ApprovedModify" \
+  "tg -InE '(reinterpret_cast|bit_cast|const_cast|memcpy|memmove|start_lifetime_as)[^;]*ApprovedModify' -- engine/src engine/include engine/tests engine/bindings engine/bench | grep -vE '^engine/tests/compile_fail\.cc:[0-9]+:.*// invariant-allow: compile-fail fixture\$'"
 
 check "audit_event never updated/deleted/truncated" \
   "tg -InEi '(update|delete from|truncate)[[:space:]]+(table[[:space:]]+)?audit_event' -- '*.go' '*.py' '*.sql' '*.cc' | grep -E '^(gateway|quant|intel|engine|db)/' | grep -v 'audit_no_update\|audit_immutable\|REVOKE'"

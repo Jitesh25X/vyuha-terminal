@@ -131,6 +131,9 @@ class Broker final : public oms::IOrderSender {
     cancelled.emplace_back(order.details.client_order_id.view());
     return true;
   }
+  [[nodiscard]] bool modify(const vyuha::risk::ApprovedModify& /*approved*/) noexcept override {
+    return false;
+  }
   std::size_t accept{std::numeric_limits<std::size_t>::max()};  // how many more it takes
   std::function<void(const OrderDetails&)> on_send;
   std::vector<std::string> sent;

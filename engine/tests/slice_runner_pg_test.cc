@@ -51,6 +51,9 @@ class Budget final : public oms::IOrderSender {
     return true;
   }
   [[nodiscard]] bool cancel(const oms::Order& /*order*/) noexcept override { return true; }
+  [[nodiscard]] bool modify(const vyuha::risk::ApprovedModify& /*approved*/) noexcept override {
+    return false;
+  }
   std::size_t accept{0};
   std::vector<std::string> sent;
 };

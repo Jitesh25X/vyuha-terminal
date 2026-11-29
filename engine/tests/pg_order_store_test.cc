@@ -679,8 +679,14 @@ class RecordingBroker final : public IOrderSender {
     cancelled.emplace_back(order.details.client_order_id.view());
     return true;
   }
+  // NOLINTNEXTLINE(bugprone-exception-escape): a test's allocation failure may terminate
+  [[nodiscard]] bool modify(const vyuha::risk::ApprovedModify& approved) noexcept override {
+    modified.push_back(approved.request());
+    return true;
+  }
   std::vector<std::string> sent;
   std::vector<std::string> cancelled;
+  std::vector<vyuha::risk::ModifyRequest> modified;
 };
 
 // Owner, 2026-11-08: a stale approval ends the order, and the rejection, its audit row and the admins' alert
@@ -733,6 +739,263 @@ TEST(PgOrderStore, AStaleApprovalIsRejectedAuditedAndAlertedTogether) {
       kDefaultApprovalMaxAge + 1'000);
   EXPECT_EQ(tx.query_value<std::string>("SELECT payload->'gate'->>'ts_ns' FROM order_event WHERE seq = 2"),
             std::to_string(gate_clock.now()));
+}
+
+// D-59: a modify goes through the router like an order: its request is in order_event (with the gate's stamp)
+// before it is sent, and the broker's answer is recorded, on a real Postgres.
+TEST(PgOrderStore, AModifyRequestIsPersistedBeforeItIsSentAndItsAnswerIsRecorded) {
+  const std::string admin = admin_url();
+  if (admin.empty()) {
+    VYUHA_SKIP_WITHOUT_SERVICE("VYUHA_TEST_POSTGRES_URL not set");
+  }
+  const TempDb db(admin);
+  const Seeded s = seed(db.url());
+  const TickingClock clock;
+  const SimClock gate_clock(clock.monotonic());
+  const Price new_price = Price::from_units(25'000'000);
+  RecordingBroker broker;
+  {
+    PgOrderEventWriter writer(db.url(), nullptr);
+    Oms oms(writer, clock, 2);
+    OrderRouter router(oms, writer, broker, Venue::kPaper, {.tag_limit = 20, .capacity = 8},
+                       testing::open_limits());
+    const auto until = [&](const auto& done) {
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+      while (!done() && std::chrono::steady_clock::now() < deadline) {
+        router.poll();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+      ASSERT_TRUE(done());
+    };
+    const OrderHandle h = oms.create(details(s, 1, 10)).value();
+    ASSERT_TRUE(router.submit(h, testing::approve(oms.order(h).details, gate_clock)));
+    until([&] { return broker.sent.size() == 1; });
+    ASSERT_TRUE(oms.apply(h, E::kBrokerAck, {.broker_order_id = "B1"}));  // seq 4
+    wait_written(writer, 4);
+
+    ASSERT_TRUE(router.modify(h, testing::approve_modify(oms.order(h), {.qty = 6, .price = new_price},
+                                                         gate_clock)));  // seq 5
+    until([&] { return broker.modified.size() == 1; });
+    EXPECT_EQ(writer.written(), 5U);               // the request was in storage before the broker saw it
+    ASSERT_TRUE(oms.apply(h, E::kModifyConfirm));  // seq 6
+    wait_written(writer, 6);
+
+    ASSERT_TRUE(
+        router.modify(h, testing::approve_modify(oms.order(h), {.price = Price::from_units(26'000'000)},
+                                                 gate_clock)));  // seq 7
+    until([&] { return broker.modified.size() == 2; });
+    ASSERT_TRUE(oms.apply(h, E::kModifyReject, {.reason_code = "SIM_TOO_LATE"}));  // seq 8
+    wait_written(writer, 8);
+    EXPECT_EQ(oms.illegal_transitions(), 0U);
+  }
+  pqxx::connection c(db.url());
+  pqxx::read_transaction tx(c);
+  EXPECT_EQ(tx.query_value<std::string>("SELECT payload->>'modified_qty' FROM order_event WHERE seq = 5"),
+            "6");
+  EXPECT_EQ(tx.query_value<std::string>("SELECT payload->>'modified_price' FROM order_event WHERE seq = 5"),
+            new_price.to_string());
+  EXPECT_EQ(tx.query_value<std::string>("SELECT payload->'gate'->>'ts_ns' FROM order_event WHERE seq = 5"),
+            std::to_string(gate_clock.now()));
+  EXPECT_EQ(tx.query_value<std::string>("SELECT to_status::text FROM order_event WHERE seq = 5"),
+            "MODIFY_PENDING");
+  EXPECT_EQ(tx.query_value<std::string>("SELECT to_status::text FROM order_event WHERE seq = 6"), "OPEN");
+  EXPECT_EQ(tx.query_value<std::string>("SELECT to_status::text FROM order_event WHERE seq = 8"), "OPEN");
+  EXPECT_EQ(tx.query_value<std::string>("SELECT reason_code FROM order_event WHERE seq = 8"), "SIM_TOO_LATE");
+  // The confirmed modify is on the order row; the rejected one is not.
+  const auto row = tx.exec("SELECT qty, price::text FROM \"order\"").one_row();
+  EXPECT_EQ(row[0].as<int>(), 6);
+  EXPECT_EQ(row[1].as<std::string>(), "2500.0000");
+  // Orders get an audit row only for the exceptional ends (stale approval, full dup table, expiry): a
+  // modify and its answer are order_event rows, not audit rows.
+  EXPECT_EQ(tx.query_value<int>("SELECT count(*) FROM audit_event WHERE action LIKE 'order.modify%'"), 0);
+}
+
+// ADR-029: a cancel asked while a modify is at the broker is logged as a CANCEL_REQUEST from MODIFY_PENDING
+// (so the log shows who asked), the modify's answer lands in CANCEL_PENDING, and the order ends as a
+// requested cancel.
+TEST(PgOrderStore, ACancelWhileAModifyIsOutIsLoggedAsARequestAndEndsCancelled) {
+  const std::string admin = admin_url();
+  if (admin.empty()) {
+    VYUHA_SKIP_WITHOUT_SERVICE("VYUHA_TEST_POSTGRES_URL not set");
+  }
+  const TempDb db(admin);
+  const Seeded s = seed(db.url());
+  const TickingClock clock;
+  const SimClock gate_clock(clock.monotonic());
+  const Price new_price = Price::from_units(25'000'000);
+  RecordingBroker broker;
+  {
+    PgOrderEventWriter writer(db.url(), nullptr);
+    Oms oms(writer, clock, 2);
+    OrderRouter router(oms, writer, broker, Venue::kPaper, {.tag_limit = 20, .capacity = 8},
+                       testing::open_limits());
+    const OrderHandle h = oms.create(details(s, 1, 10)).value();
+    ASSERT_TRUE(router.submit(h, testing::approve(oms.order(h).details, gate_clock)));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    const auto until = [&](const auto& done) {
+      while (!done() && std::chrono::steady_clock::now() < deadline) {
+        router.poll();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+      ASSERT_TRUE(done());
+    };
+    until([&] { return broker.sent.size() == 1; });
+    ASSERT_TRUE(oms.apply(h, E::kBrokerAck, {.broker_order_id = "B1"}));  // seq 4
+    wait_written(writer, 4);
+    ASSERT_TRUE(router.modify(h, testing::approve_modify(oms.order(h), {.qty = 6, .price = new_price},
+                                                         gate_clock)));  // seq 5
+    until([&] { return broker.modified.size() == 1; });
+    ASSERT_TRUE(router.cancel(h));  // seq 6, recorded as the cancel goes out
+    EXPECT_EQ(broker.cancelled.size(), 1U);
+    ASSERT_TRUE(oms.apply(h, E::kModifyConfirm));  // seq 7: the late answer, status stays
+    ASSERT_TRUE(oms.apply(h, E::kCancelConfirm));  // seq 8: a requested cancel
+    wait_written(writer, 8);
+    EXPECT_EQ(oms.illegal_transitions(), 0U);
+  }
+  pqxx::connection c(db.url());
+  pqxx::read_transaction tx(c);
+  const auto row = [&tx](int seq) {
+    return tx
+        .exec("SELECT from_status::text, to_status::text FROM order_event WHERE seq = " + std::to_string(seq))
+        .one_row();
+  };
+  EXPECT_EQ(row(5)[1].as<std::string>(), "MODIFY_PENDING");
+  EXPECT_EQ(row(6)[0].as<std::string>(), "MODIFY_PENDING");
+  EXPECT_EQ(row(6)[1].as<std::string>(), "CANCEL_PENDING");
+  EXPECT_EQ(row(7)[0].as<std::string>(), "CANCEL_PENDING");
+  EXPECT_EQ(row(7)[1].as<std::string>(), "CANCEL_PENDING");
+  EXPECT_EQ(row(8)[0].as<std::string>(), "CANCEL_PENDING");
+  EXPECT_EQ(row(8)[1].as<std::string>(), "CANCELLED");
+  const auto order = tx.exec("SELECT status::text, qty, price::text FROM \"order\"").one_row();
+  EXPECT_EQ(order[0].as<std::string>(), "CANCELLED");
+  EXPECT_EQ(order[1].as<int>(), 6);  // the modify's late confirm took
+  EXPECT_EQ(order[2].as<std::string>(), "2500.0000");
+}
+
+// ADR-029 amendment, D-56: the log tells a requested cancel from the broker's own. Order 1 is cancelled by a
+// trader, then a fill moves it to PARTIALLY_FILLED before the broker's confirm: CANCEL_REQUESTED. Order 2 is
+// cancelled by the broker while a modify is out, nobody having asked: BROKER_CANCEL, and the modify's late
+// answer is still stored. Order 3's cancel is refused with no reason given: CANCEL_REJECTED (ADR-029,
+// amended again), so the log can rebuild the cancel-asked flag.
+TEST(PgOrderStore, TheLogTellsARequestedCancelFromTheBrokersOwn) {
+  const std::string admin = admin_url();
+  if (admin.empty()) {
+    VYUHA_SKIP_WITHOUT_SERVICE("VYUHA_TEST_POSTGRES_URL not set");
+  }
+  const TempDb db(admin);
+  const Seeded s = seed(db.url());
+  const TickingClock clock;
+  const SimClock gate_clock(clock.monotonic());
+  RecordingBroker broker;
+  Uuid asked_id;
+  Uuid broker_id;
+  Uuid refused_id;
+  {
+    PgOrderEventWriter writer(db.url(), nullptr);
+    Oms oms(writer, clock, 3);
+    OrderRouter router(oms, writer, broker, Venue::kPaper, {.tag_limit = 20, .capacity = 8},
+                       testing::open_limits());
+    const OrderHandle asked = oms.create(details(s, 1, 10)).value();
+    const OrderHandle by_broker = oms.create(details(s, 2, 10)).value();
+    asked_id = oms.order(asked).details.id;
+    broker_id = oms.order(by_broker).details.id;
+    const OrderHandle refused = oms.create(details(s, 3, 10)).value();
+    refused_id = oms.order(refused).details.id;
+    ASSERT_TRUE(router.submit(refused, testing::approve(oms.order(refused).details, gate_clock)));
+    ASSERT_TRUE(router.submit(asked, testing::approve(oms.order(asked).details, gate_clock)));
+    ASSERT_TRUE(router.submit(by_broker, testing::approve(oms.order(by_broker).details, gate_clock)));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    const auto until = [&](const auto& done) {
+      while (!done() && std::chrono::steady_clock::now() < deadline) {
+        router.poll();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+      ASSERT_TRUE(done());
+    };
+    until([&] { return broker.sent.size() == 3; });
+    ASSERT_TRUE(oms.apply(refused, E::kBrokerAck, {.broker_order_id = "B3"}));  // seq 4
+    ASSERT_TRUE(router.cancel(refused));                                        // seq 5
+    ASSERT_TRUE(oms.apply(refused, E::kCancelReject));  // seq 6: the broker gave no reason
+    ASSERT_TRUE(oms.apply(asked, E::kBrokerAck, {.broker_order_id = "B1"}));      // seq 4
+    ASSERT_TRUE(oms.apply(by_broker, E::kBrokerAck, {.broker_order_id = "B2"}));  // seq 4
+    ASSERT_TRUE(router.cancel(asked));                                            // seq 5: CANCEL_PENDING
+    ASSERT_TRUE(
+        oms.apply(asked, E::kPartialFill,
+                  {.fill_qty = 4, .fill_price = Price::from_units(24'500'000), .broker_trade_id = "T1"}));
+    ASSERT_TRUE(oms.apply(asked, E::kCancelConfirm));  // seq 7: from PARTIALLY_FILLED, as asked
+    ASSERT_TRUE(
+        router.modify(by_broker, testing::approve_modify(oms.order(by_broker), {.qty = 6}, gate_clock)));
+    until([&] { return broker.modified.size() == 1; });   // seq 5: MODIFY_PENDING
+    ASSERT_TRUE(oms.apply(by_broker, E::kBrokerCancel));  // seq 6: nobody asked
+    ASSERT_TRUE(oms.apply(by_broker, E::kModifyReject, {.reason_code = "TOO_LATE"}));  // seq 7
+    wait_written(writer, 20);
+    EXPECT_EQ(oms.illegal_transitions(), 0U);
+  }
+  pqxx::connection c(db.url());
+  pqxx::read_transaction tx(c);
+  const auto row = [&tx](const Uuid& id, int seq) {
+    return tx
+        .exec(
+            "SELECT from_status::text, to_status::text, coalesce(reason_code, '') FROM order_event "
+            "WHERE order_id = $1::uuid AND seq = $2",
+            pqxx::params{id.to_string(), seq})
+        .one_row();
+  };
+  EXPECT_EQ(row(asked_id, 7)[0].as<std::string>(), "PARTIALLY_FILLED");
+  EXPECT_EQ(row(asked_id, 7)[1].as<std::string>(), "CANCELLED");
+  EXPECT_EQ(row(asked_id, 7)[2].as<std::string>(), "CANCEL_REQUESTED");
+  EXPECT_EQ(row(broker_id, 6)[0].as<std::string>(), "MODIFY_PENDING");
+  EXPECT_EQ(row(broker_id, 6)[1].as<std::string>(), "CANCELLED");
+  EXPECT_EQ(row(broker_id, 6)[2].as<std::string>(), "BROKER_CANCEL");
+  EXPECT_EQ(row(broker_id, 7)[0].as<std::string>(), "CANCELLED");
+  EXPECT_EQ(row(broker_id, 7)[2].as<std::string>(), "TOO_LATE");
+  EXPECT_EQ(tx.query_value<int>("SELECT filled_qty FROM \"order\" WHERE id = '" + asked_id.to_string() + "'"),
+            4);
+  EXPECT_EQ(row(refused_id, 6)[0].as<std::string>(), "CANCEL_PENDING");
+  EXPECT_EQ(row(refused_id, 6)[1].as<std::string>(), "OPEN");
+  EXPECT_EQ(row(refused_id, 6)[2].as<std::string>(), "CANCEL_REJECTED");
+}
+
+// A cancel that goes ahead of a modify not yet sent withdraws it in the log, in order.
+TEST(PgOrderStore, ACancelWithdrawsAnUnsentModifyAndTheLogShowsIt) {
+  const std::string admin = admin_url();
+  if (admin.empty()) {
+    VYUHA_SKIP_WITHOUT_SERVICE("VYUHA_TEST_POSTGRES_URL not set");
+  }
+  const TempDb db(admin);
+  const Seeded s = seed(db.url());
+  const TickingClock clock;
+  const SimClock gate_clock(clock.monotonic());
+  RecordingBroker broker;
+  {
+    PgOrderEventWriter writer(db.url(), nullptr);
+    Oms oms(writer, clock, 2);
+    OrderRouter router(oms, writer, broker, Venue::kPaper, {.tag_limit = 20, .capacity = 8},
+                       testing::open_limits());
+    const OrderHandle h = oms.create(details(s, 1, 10)).value();
+    ASSERT_TRUE(router.submit(h, testing::approve(oms.order(h).details, gate_clock)));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (broker.sent.empty() && std::chrono::steady_clock::now() < deadline) {
+      router.poll();
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_EQ(broker.sent.size(), 1U);
+    ASSERT_TRUE(oms.apply(h, E::kBrokerAck, {.broker_order_id = "B1"}));
+    ASSERT_TRUE(router.modify(h, testing::approve_modify(oms.order(h), {.qty = 20}, gate_clock)));  // seq 5
+    ASSERT_TRUE(router.cancel(h));  // withdraws it (seq 6), then asks for the cancel (seq 7)
+    wait_written(writer, 7);
+    router.poll();
+    EXPECT_TRUE(broker.modified.empty());
+    EXPECT_EQ(broker.cancelled.size(), 1U);
+    EXPECT_EQ(oms.illegal_transitions(), 0U);
+  }
+  pqxx::connection c(db.url());
+  pqxx::read_transaction tx(c);
+  EXPECT_EQ(tx.query_value<std::string>("SELECT reason_code FROM order_event WHERE seq = 6"),
+            "MODIFY_WITHDRAWN");
+  EXPECT_EQ(tx.query_value<std::string>("SELECT to_status::text FROM order_event WHERE seq = 7"),
+            "CANCEL_PENDING");
+  EXPECT_EQ(tx.query_value<int>("SELECT qty FROM \"order\""), 10);  // the raise never took
 }
 
 // D-24: when R-DUP's table is full the order is refused, and the desk hears about it in the same transaction.

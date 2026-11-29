@@ -15,6 +15,7 @@
 #include "vyuha/core/price.h"
 #include "vyuha/oms/oms.h"
 #include "vyuha/oms/ops_window.h"
+#include "vyuha/risk/approved_modify.h"
 #include "vyuha/risk/approved_order.h"
 
 namespace vyuha::oms {
@@ -36,6 +37,14 @@ class IOrderSender {
   // it is harmless. The order may have no broker_order_id yet (handed over with no ack, or restored and not
   // reconciled): find it by broker_tag, or return false, never true for nothing.
   [[nodiscard]] virtual bool cancel(const Order& order) noexcept = 0;
+  // Asks the broker to change the working order the approval is for (D-59). Takes only the gate's
+  // ApprovedModify, so no modify reaches a broker without the gate (invariant 1). The router calls it once
+  // the request is durable and the order is acked; a spent approval is refused (false). false means "try
+  // again later" with nothing sent, as send does. The broker's answer comes back as kModifyConfirm or
+  // kModifyReject. false means only "busy, try again" (every modify behind it waits): an order the broker
+  // doesn't know is answered with kModifyReject, never false. A live adapter that can't modify yet returns
+  // false (TODO(M3)), and the router then lets the modify expire from its queue: nothing is sent.
+  [[nodiscard]] virtual bool modify(const risk::ApprovedModify& approved) noexcept = 0;
 };
 
 struct BrokerOrderView {
@@ -45,6 +54,10 @@ struct BrokerOrderView {
   Price average_price{};          // NOLINT(readability-redundant-member-init): partly filled by designators
   std::string broker_order_id{};  // NOLINT(readability-redundant-member-init)
   // What the broker says the order now is. 0 or empty: the adapter didn't say. A modify changes these.
+  // Adapters should report all three. Restart recovery fails closed on them (ADR-029, amended a third time):
+  // for an order the broker still has working, a price or trigger different from ours holds it, and for one
+  // restored mid-change (MODIFY_PENDING, CANCEL_PENDING or PARTIALLY_FILLED) a missing qty, or a missing
+  // price or trigger its order type has, holds it too (RECON_MISMATCH, still reachable by cancel_all).
   std::int32_t qty{0};
   std::optional<Price> price{};          // NOLINT(readability-redundant-member-init)
   std::optional<Price> trigger_price{};  // NOLINT(readability-redundant-member-init)
@@ -206,11 +219,42 @@ class OrderRouter {
   struct CancelAll {
     std::size_t asked{0};
     std::size_t failed{0};
-    std::size_t unrecorded{
-        0};                 // asked, but the ring was full: the status catches up on the ack or the next call
+    // Asked, but the ring was full, so CANCEL_REQUEST wasn't recorded. The OMS still knows the cancel is
+    // asked (Order::cancel_asked), so the broker's confirm ends the order as the requested cancel.
+    std::size_t unrecorded{0};
     std::size_t queued{0};  // waiting for a token
   };
   CancelAll cancel_all() noexcept;
+  // Sends a gate-approved modify of the order's qty and/or price and/or trigger (D-59), persisted before it
+  // is sent as an order is (ADR-025):
+  //  - The approval must be unspent, for this router's venue, for exactly this order as the OMS has it plus
+  //    the change, and no older than the approval limit (R-APPROVAL-STALE, nothing recorded). A slice child
+  //    is refused for now. Anything else is kInvalidArgument and changes nothing.
+  //  - One modify per order: while one is out or queued a second is refused. An order that is ending (cancel
+  //    queued, asked or pending) or has ended is refused.
+  //  - An OPEN or PARTIALLY_FILLED order has the request recorded now (MODIFY_PENDING): a full sink is
+  //    kCapacityExceeded, and ADR-027's outage rules apply (kOrderLogUnavailable for a qty raise or a price
+  //    or trigger change while the log isn't durable; a qty cut is recorded and waits for durability). A
+  //    request that is not recorded is never sent.
+  //  - A SENT order's modify is held until the ack has moved it to OPEN (D-47), then recorded. If the order
+  //    ends first, or the log refuses the request then, or it waits past queue_max_age, it is dropped
+  //    (modifies_dropped), never sent.
+  // poll sends it once its request is durable, with a token from the account's per-exchange budget (D-20).
+  // A cancel of the order withdraws a modify not yet sent (recorded as a kModifyReject MODIFY_WITHDRAWN) and
+  // goes ahead. A cancel while the modify is at the broker is recorded as CANCEL_REQUEST from MODIFY_PENDING
+  // (ADR-029) as it goes out, and the modify stays out. Once a cancel is asked (Order::cancel_asked, recorded
+  // or not) no modify is accepted until the broker refuses it. The broker's answer reaches the OMS as
+  // kModifyConfirm / kModifyReject.
+  [[nodiscard]] std::expected<void, Error> modify(OrderHandle handle, risk::ApprovedModify approved) noexcept;
+  [[nodiscard]] std::size_t modifies_queued() const noexcept { return mods_.size(); }
+  // Modifies that were never sent: dropped before they were recorded (the order ended, the log refused the
+  // request, it waited too long), or withdrawn after (a cancel, a fill that left nothing to change, queue
+  // age).
+  [[nodiscard]] std::uint64_t modifies_dropped() const noexcept { return modifies_dropped_; }
+  [[nodiscard]] std::uint64_t modifies_sent() const noexcept { return modifies_sent_; }
+  // Modify approvals refused as too old or from before a pause; orders' own are in stale_approvals().
+  [[nodiscard]] std::uint64_t stale_modify_approvals() const noexcept { return stale_modify_approvals_; }
+
   // One order's cancel, under the same rules. An order still waiting to be sent is dropped and never goes
   // out. False if there is nothing to cancel.
   bool cancel(OrderHandle handle) noexcept;
@@ -231,6 +275,18 @@ class OrderRouter {
     ISliceHold* hold{nullptr};  // a slice child's: asked before it is sent
     // Its parent stopped (D-56): never sent, only the expiry is left to record.
     ISliceHold::Answer pulled{ISliceHold::Answer::kGo};
+  };
+  // A modify between the gate and the broker's answer. At most one per order.
+  struct PendingModify {
+    OrderHandle handle{0};
+    risk::ApprovedModify approved;
+    bool recorded{false};     // kModifyRequest is in the OMS
+    std::uint64_t ticket{0};  // with `recorded`: durable() must reach this before it is sent
+    bool sent{false};         // the adapter has it; the entry stays until the OMS has the answer
+    bool done{false};
+    bool expire_after_pause{false};
+    // Set: never send it, and record this reason as its rejection.
+    std::string_view withdraw{};  // NOLINT(readability-redundant-member-init): -Wmissing-field-initializers
   };
   struct SendBucket {
     Uuid account{};
@@ -264,6 +320,19 @@ class OrderRouter {
   void take_token(const OrderDetails& details, Nanos now) noexcept;
   [[nodiscard]] bool may_be_at_broker(OrderHandle handle) const noexcept;
   void drain_cancels(CancelAll& out) noexcept;
+  void drain_modifies() noexcept;
+  // Step one queued modify. false: stop the queue for this poll (the adapter is busy, or nothing later is
+  // durable either).
+  [[nodiscard]] bool advance_modify(PendingModify& mod, Nanos now) noexcept;
+  // Never send it: ends the entry if nothing was recorded, else records kModifyReject with `reason` (retried
+  // by poll if the sink is full).
+  void withdraw_modify(PendingModify& mod, std::string_view reason) noexcept;
+  void withdraw_modifies_of(OrderHandle handle) noexcept;
+  [[nodiscard]] bool ending(OrderHandle handle) const noexcept;
+  [[nodiscard]] std::string_view modify_refusal(OrderHandle handle,
+                                                const risk::ApprovedModify& approved) const noexcept;
+  [[nodiscard]] std::string_view overdue_at(const risk::GateStamp& stamp, bool flagged,
+                                            Nanos now) const noexcept;
 
   Oms* oms_;
   IOrderEventSink* sink_;
@@ -275,8 +344,13 @@ class OrderRouter {
   Nanos queue_max_age_;
   const ISendLimits* limits_;
   std::vector<Pending> pending_;
-  std::vector<OrderHandle> cancels_;  // each order at most once, so reserved at the OMS's capacity
-  std::vector<std::uint8_t> asked_;   // per handle: the broker has been asked to cancel it
+  std::vector<PendingModify> mods_;  // reserved at the OMS's capacity: at most one per order
+  std::uint64_t modifies_dropped_{0};
+  std::uint64_t modifies_sent_{0};
+  std::uint64_t stale_modify_approvals_{0};
+  // Each order at most once, so reserved at the OMS's capacity. Whether the broker has been asked is the
+  // OMS's Order::cancel_asked, which the router sets as each cancel goes out.
+  std::vector<OrderHandle> cancels_;
   std::array<SendBucket, kSendBuckets> buckets_{};
   LatencyHistogram approval_to_send_;
   std::uint64_t stale_approvals_{0};

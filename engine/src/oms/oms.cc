@@ -303,6 +303,41 @@ void Oms::refuse(const Uuid& order_id) noexcept {
   }
 }
 
+// Where an event takes the order, if anywhere: the table, with the rows that depend on the order (see
+// order_state.h). An answer to a modify still out, after a fill moved the order on, a cancel was asked or the
+// order ended, is still a fact: applied, and the status stays. So is the answer to a cancel that was asked
+// (ADR-029 amendment): a confirm ends the order as the requested cancel, a refusal leaves the status.
+std::optional<OrderStatus> Oms::status_after(const Order& order, OrderEvent event) noexcept {
+  const bool modify_answer = event == OrderEvent::kModifyConfirm || event == OrderEvent::kModifyReject;
+  if (modify_answer && order.modify_out && order.status != OrderStatus::kModifyPending) {
+    return order.status;
+  }
+  const bool cancel_answer = event == OrderEvent::kCancelConfirm || event == OrderEvent::kCancelReject;
+  if (cancel_answer && order.status != OrderStatus::kCancelPending && awaits_cancel_answer(order)) {
+    return event == OrderEvent::kCancelConfirm ? OrderStatus::kCancelled : order.status;
+  }
+  const std::optional<OrderStatus> next = next_status(order.status, event);
+  if (next.has_value() && event == OrderEvent::kCancelReject && order.status == OrderStatus::kCancelPending) {
+    return after_cancel_reject(order);  // ADR-029
+  }
+  if (next.has_value() && modify_answer && order.status == OrderStatus::kModifyPending) {
+    // ADR-029, amended again: an order that has traded goes back to PARTIALLY_FILLED (the table says OPEN);
+    // modify_answer makes it FILLED if the fills now reach its qty.
+    return order.filled_qty > 0 ? OrderStatus::kPartiallyFilled : OrderStatus::kOpen;
+  }
+  return next;
+}
+
+// ADR-029: a refused cancel returns the order to the status it would have had: MODIFY_PENDING while a modify
+// is unanswered, else PARTIALLY_FILLED if it has traded, else OPEN. From the fills, not from the status the
+// cancel was asked in: one asked from MODIFY_PENDING may have had fills already.
+OrderStatus Oms::after_cancel_reject(const Order& order) noexcept {
+  if (order.modify_out) {
+    return OrderStatus::kModifyPending;
+  }
+  return order.filled_qty > 0 ? OrderStatus::kPartiallyFilled : OrderStatus::kOpen;
+}
+
 // NOLINTNEXTLINE(bugprone-exception-escape)
 std::expected<OrderStatus, Error> Oms::illegal(const Order& order, OrderEvent event) noexcept {
   ++illegal_;
@@ -407,10 +442,7 @@ std::expected<OrderStatus, Error> Oms::apply(OrderHandle handle, OrderEvent even
     return fill(order, details);
   }
   const bool modify_answer = event == OrderEvent::kModifyConfirm || event == OrderEvent::kModifyReject;
-  // An answer to a modify still out, after a fill moved the order on: the answer is still a fact.
-  const bool late_answer = modify_answer && order.modify_out && order.status != OrderStatus::kModifyPending;
-  const std::optional<OrderStatus> next =
-      late_answer ? std::optional{order.status} : next_status(order.status, event);
+  const std::optional<OrderStatus> next = status_after(order, event);
   if (!next.has_value() ||
       (order.needs_reconcile && (event == OrderEvent::kSend || event == OrderEvent::kModifyRequest))) {
     return illegal(order, event);
@@ -437,12 +469,36 @@ std::expected<OrderStatus, Error> Oms::apply(OrderHandle handle, OrderEvent even
   if (recorded.fill_qty == 0) {
     recorded.fill_price = Price{};
   }
-  const bool late_ack = event == OrderEvent::kBrokerAck && *next == order.status;
-  const auto result = record(order, *next, *filled, recorded, late_ack ? kLateAck : details.reason_code);
-  if (result.has_value() && event >= OrderEvent::kReconcileOpen) {
-    order.needs_reconcile = false;
+  const auto result = record(order, *next, *filled, recorded, reason_for(order, event, *next, details));
+  if (result.has_value()) {
+    order.needs_reconcile = order.needs_reconcile && event < OrderEvent::kReconcileOpen;
+    // Asked once its request is recorded (or the router says so, note_cancel_asked); a refusal ends it, and
+    // the order may be modified again.
+    order.cancel_asked =
+        (order.cancel_asked || event == OrderEvent::kCancelRequest) && event != OrderEvent::kCancelReject;
   }
   return result;
+}
+
+// The event's reason_code. Who ended an order CANCELLED (D-56): a cancel confirm is always the requested
+// cancel; a broker cancel says so unless the adapter gave its own reason (IOC_REMAINDER, say), and can't pass
+// itself off as requested. A cancel reject with no reason of its own says CANCEL_REJECTED.
+std::string_view Oms::reason_for(const Order& order, OrderEvent event, OrderStatus next,
+                                 const EventDetails& details) noexcept {
+  const std::string_view given = details.reason_code;
+  if (event == OrderEvent::kBrokerAck && next == order.status) {
+    return kLateAck;
+  }
+  if (event == OrderEvent::kCancelConfirm) {
+    return kCancelRequested;
+  }
+  if (event == OrderEvent::kBrokerCancel && (given.empty() || given == kCancelRequested)) {
+    return kBrokerCancelled;
+  }
+  if (event == OrderEvent::kCancelReject && given.empty()) {
+    return kCancelRejected;  // so the log can rebuild Order::cancel_asked (M2.7)
+  }
+  return given;
 }
 
 // NOLINTNEXTLINE(bugprone-exception-escape)
@@ -521,8 +577,8 @@ std::expected<OrderStatus, Error> Oms::modify_answer(Order& order, OrderEvent ev
   }
   // The answer is what completed it.
   const OrderStatus to = !is_terminal(next) && order.filled_qty >= new_qty ? OrderStatus::kFilled : next;
-  const auto recorded =
-      record(order, to, order.filled_qty, details, below_fills ? kReconMismatch : std::string_view{}, modify);
+  const auto recorded = record(order, to, order.filled_qty, details,
+                               below_fills ? kReconMismatch : details.reason_code, modify);
   if (recorded.has_value()) {
     recon_mismatches_ += below_fills ? 1U : 0U;
     live.qty = new_qty;
@@ -549,6 +605,12 @@ std::expected<OrderStatus, Error> Oms::record_sent(OrderHandle handle) noexcept 
     return std::unexpected(kNoOrder);
   }
   return record(orders_[handle], OrderStatus::kSent, orders_[handle].filled_qty, {}, {});
+}
+
+void Oms::note_cancel_asked(OrderHandle handle) noexcept {
+  if (handle < orders_.size() && !is_terminal(orders_[handle].status)) {
+    orders_[handle].cancel_asked = true;
+  }
 }
 
 std::expected<void, Error> Oms::raise_mismatch(OrderHandle handle) noexcept {
@@ -592,6 +654,7 @@ std::expected<OrderHandle, Error> Oms::restore(const RecoveredOrder& recovered) 
                           .filled_qty = recovered.filled_qty,
                           .broker_order_id = broker_id,
                           .needs_reconcile = true,
+                          .cancel_asked = recovered.status == OrderStatus::kCancelPending,
                           .went_unknown = recovered.status == OrderStatus::kUnknown});
   const auto handle = static_cast<OrderHandle>(orders_.size() - 1);
   index_client(handle);

@@ -12,6 +12,7 @@
 #include "vyuha/core/clock.h"
 #include "vyuha/core/error.h"
 #include "vyuha/oms/oms.h"
+#include "vyuha/risk/approved_modify.h"
 #include "vyuha/risk/approved_order.h"
 #include "vyuha/risk/gate_context.h"
 #include "vyuha/risk/gate_stamp.h"
@@ -154,6 +155,19 @@ struct GateDecision {
   }
 };
 
+// What evaluate_modify decided (D-59). Like GateDecision, but the approval is an ApprovedModify.
+struct ModifyDecision {
+  std::optional<ApprovedModify> approved;  // empty: rejected
+  std::optional<RuleResult> rejection;     // the hard failure that stopped the chain
+  std::array<RuleResult, kRuleCount> warnings{};
+  std::size_t warning_count{0};
+  GateStamp stamp;
+
+  [[nodiscard]] std::span<const RuleResult> warning_list() const noexcept {
+    return std::span(warnings).first(warning_count);
+  }
+};
+
 // What a check-only evaluation found (D-49). It has no ApprovedOrder and no way to make one: a passed check
 // sends nothing.
 struct GateCheck {
@@ -194,6 +208,28 @@ class RiskGate {
   // one lot at a time).
   [[nodiscard]] GateCheck check(GateContext& ctx, const oms::OrderDetails& order) const noexcept;
 
+  // The gate for a modify of a working order's qty, price and/or trigger (D-59). `order` is the order as the
+  // OMS has it (details, status, filled_qty, modify state); the gate never changes it. It runs the whole
+  // chain on the order as it would be after the modify, through the same run_chain as evaluate, with these
+  // differences:
+  //  - Direction is judged on the order's own remaining quantity while the book doesn't count the order,
+  //    which is the case until M2.6 feeds working totals (fail closed): a qty increase is opening if the
+  //    whole post-modify remainder (new qty less fills), taken as an order of the order's side, is opening by
+  //    D-29; a price or trigger change keeps the order's own direction (D-29 on its remainder). Once the book
+  //    counts the order (its same-side working total is at least the remainder) the judgement is on the
+  //    change alone: the increase, or nothing added. A qty decrease alone is always reducing. A qty decrease
+  //    together with a price change takes the price rule: only a pure decrease is exempt from the limits.
+  //    With positions not loaded every modify counts as opening.
+  //  - R-DUP does not apply (the same order), nor does R-OPEN-ORDERS (a modify adds no order). R-OPS takes a
+  //    token through the same two-phase on_approved as an order, and only on approval.
+  //  - Rules 14-22 see the whole post-modify order (an upper bound, so never weaker than a new order of that
+  //    size); the shape, fat-finger, value and freeze rules see the new qty, price and trigger.
+  // A modify that asks for nothing, for a qty at or below what has filled, or for an order that has ended,
+  // is refused R-ORDER-SHAPE. The approval is spent by OrderRouter::modify; one approved here for an order
+  // that can't be modified is refused there.
+  [[nodiscard]] ModifyDecision evaluate_modify(GateContext& ctx, const oms::Order& order,
+                                               const ModifyRequest& request) const noexcept;
+
   // Whether the order only reduces the account's position: not opening, as D-29 has it for evaluate and check
   // (a flip is opening). False while positions aren't loaded.
   [[nodiscard]] static bool reduces(const GateContext& ctx, const oms::OrderDetails& order) noexcept;
@@ -214,14 +250,33 @@ class RiskGate {
     std::int64_t flip_close_qty{0};
   };
   [[nodiscard]] static Direction direction(const GateContext& ctx, const oms::OrderDetails& order) noexcept;
+  // D-59: the direction of a modify, judged on the change (see evaluate_modify).
+  [[nodiscard]] static Direction modify_direction(const GateContext& ctx, const oms::Order& order,
+                                                  const ModifyRequest& request) noexcept;
+
+  // How the chain differs from an order's: a freeze-quantity parent's check (leaves out R-OPS, tells the
+  // rules, see GateFacts::sliced_parent), or a modify (leaves out R-DUP and R-OPEN-ORDERS).
+  struct Mode {
+    bool parent_check{false};
+    bool modify{false};
+    // A modify that only cuts the quantity, with no price or trigger in the request (D-59): R-KILL doesn't
+    // apply, as a cut can only reduce risk. Anything else, a cut with a price included, stays refused.
+    bool pure_cut{false};
+  };
+  [[nodiscard]] static constexpr bool skipped(const Mode& mode, RuleCode code) noexcept {
+    return (mode.parent_check && code == RuleCode::kOps) ||
+           (mode.modify && (code == RuleCode::kDup || code == RuleCode::kOpenOrders)) ||
+           (mode.pure_cut && code == RuleCode::kKill);
+  }
 
   // Everything evaluate and check share, so the two cannot drift: the pause observation, the facts and the
-  // chain. `parent_check` leaves out R-OPS and tells the rules (GateFacts::sliced_parent). Fills `out` (a
-  // GateDecision or a GateCheck, in place: copying one costs tens of ns on the hot path) except
-  // stamp.eval_ns, and returns the facts. Defined and used only in risk_gate.cc.
+  // chain. `mode` says what is left out. Fills `out` (a GateDecision, GateCheck or ModifyDecision, in place:
+  // copying one costs tens of ns on the hot path) except stamp.eval_ns, and returns the facts. `way` is the
+  // direction the caller worked out. Defined and used only in risk_gate.cc.
   template <class Out>
-  [[nodiscard]] GateFacts run_chain(GateContext& ctx, const oms::OrderDetails& order, bool parent_check,
-                                    Out& out) const noexcept;
+  [[nodiscard, gnu::always_inline]] GateFacts run_chain(GateContext& ctx, const oms::OrderDetails& order,
+                                                        Mode mode, const Direction& way,
+                                                        Out& out) const noexcept;
 
   std::array<Rule, kRuleCount> rules_{};
   std::size_t count_{0};

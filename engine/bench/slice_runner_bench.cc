@@ -52,6 +52,9 @@ class NullSender final : public vyuha::oms::IOrderSender {
     return true;
   }
   [[nodiscard]] bool cancel(const vyuha::oms::Order& /*order*/) noexcept override { return true; }
+  [[nodiscard]] bool modify(const vyuha::risk::ApprovedModify& /*approved*/) noexcept override {
+    return false;
+  }
 };
 
 // The gate's limits, or no send budget at all, so queued orders stay queued.
