@@ -5,6 +5,7 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <system_error>
 #include <utility>
 
@@ -68,10 +69,10 @@ OrderRouter::OrderRouter(Oms& oms, IOrderEventSink& sink, IOrderSender& sender, 
       capacity_(config.capacity),
       approval_max_age_(config.approval_max_age),
       queue_max_age_(config.queue_max_age),
-      limits_(&limits),
-      asked_(oms.capacity(), 0) {
+      limits_(&limits) {
   pending_.reserve(config.capacity);
   cancels_.reserve(oms.capacity());
+  mods_.reserve(oms.capacity());
 }
 
 // NOLINTNEXTLINE(bugprone-exception-escape): within the reserved capacity, so push_back can't allocate
@@ -122,10 +123,14 @@ std::size_t OrderRouter::poll() noexcept {
     for (Pending& p : pending_) {
       p.expire_after_pause = !p.sent && !p.done;
     }
+    for (PendingModify& m : mods_) {
+      m.expire_after_pause = !m.sent && !m.done;
+    }
   }
   const Nanos now = oms_->clock().monotonic();
   CancelAll ignored;
   drain_cancels(ignored);  // ahead of new orders: they take the tokens first (D-20)
+  drain_modifies();        // then modifies: they reduce or move risk already working, and use tokens too
   for (Pending& next : pending_) {
     if (!next.done && advance(next, now, sent) == Step::kStop) {
       break;
@@ -224,11 +229,16 @@ bool OrderRouter::paused_since(const risk::GateStamp& stamp) const noexcept {
 }
 
 std::string_view OrderRouter::overdue(const Pending& pending, Nanos now) const noexcept {
-  if (pending.expire_after_pause || paused_since(pending.approved.stamp())) {
+  return overdue_at(pending.approved.stamp(), pending.expire_after_pause, now);
+}
+
+std::string_view OrderRouter::overdue_at(const risk::GateStamp& stamp, bool flagged,
+                                         Nanos now) const noexcept {
+  if (flagged || paused_since(stamp)) {
     return kExpiredAfterPause;
   }
   // ADR-027, on the monotonic clock (D-26). A negative age can't happen, and would expire: fail closed.
-  const Nanos queued_for = now - pending.approved.stamp().monotonic;
+  const Nanos queued_for = now - stamp.monotonic;
   return queued_for > queue_max_age_ || queued_for < 0 ? kExpiredInQueue : std::string_view{};
 }
 
@@ -334,10 +344,14 @@ void OrderRouter::drain_cancels(CancelAll& out) noexcept {
       continue;
     }
     take_token(order.details, oms_->clock().monotonic());
-    asked_[handle] = 1;
-    if (status == OrderStatus::kOpen || status == OrderStatus::kPartiallyFilled) {
-      // The broker has been asked either way. A full sink only leaves the status behind until the ack or the
-      // next call: it never holds up the cancel itself.
+    // The OMS knows the cancel is asked from here on, recorded or not (ADR-029 amendment): no modify is
+    // accepted, and the broker's confirm is the requested cancel even if a fill moves the order on first.
+    oms_->note_cancel_asked(handle);
+    // The request is recorded as the cancel goes out, before any broker answer is applied: from OPEN,
+    // PARTIALLY_FILLED and MODIFY_PENDING (ADR-029: the modify stays out). A full order log never holds a
+    // cancel back; it only leaves CANCEL_REQUEST unrecorded, and the flag above stands in for it.
+    if (status == OrderStatus::kOpen || status == OrderStatus::kPartiallyFilled ||
+        status == OrderStatus::kModifyPending) {
       if (!oms_->apply(handle, OrderEvent::kCancelRequest).has_value()) {
         ++out.unrecorded;
       }
@@ -355,7 +369,12 @@ void OrderRouter::drain_refused() noexcept {
 
 // NOLINTNEXTLINE(bugprone-exception-escape): both vectors are reserved, so nothing here allocates
 OrderRouter::CancelAll OrderRouter::cancel_all() noexcept {
-  drain_refused();  // a refusal still in the sink would make a refused order look cancellable
+  drain_refused();                  // a refusal still in the sink would make a refused order look cancellable
+  for (PendingModify& m : mods_) {  // a modify not sent yet never goes ahead of a cancel (D-59)
+    if (!m.done && !m.sent) {
+      withdraw_modify(m, kModifyWithdrawn);
+    }
+  }
   // Which parents had already stopped, before this call ends any sibling: the rest were cancelled by it, and
   // held as such even if the sink can't record it yet.
   for (Pending& p : pending_) {
@@ -375,9 +394,9 @@ OrderRouter::CancelAll OrderRouter::cancel_all() noexcept {
   }
   std::erase_if(pending_, [](const Pending& p) { return p.done; });
   cancels_.clear();  // built again: every order once, and the ones not asked yet at the front
-  for (const std::uint8_t already_asked : {std::uint8_t{0}, std::uint8_t{1}}) {
+  for (const bool already_asked : {false, true}) {
     for (OrderHandle handle = 0; handle < oms_->size(); ++handle) {
-      if (asked_[handle] == already_asked && may_be_at_broker(handle)) {
+      if (oms_->order(handle).cancel_asked == already_asked && may_be_at_broker(handle)) {
         cancels_.push_back(handle);
       }
     }
@@ -389,7 +408,8 @@ OrderRouter::CancelAll OrderRouter::cancel_all() noexcept {
 
 // NOLINTNEXTLINE(bugprone-exception-escape): reserved for every order, and each is queued at most once
 bool OrderRouter::cancel(OrderHandle handle) noexcept {
-  drain_refused();  // a refusal still in the sink would make a refused order look cancellable
+  drain_refused();               // a refusal still in the sink would make a refused order look cancellable
+  withdraw_modifies_of(handle);  // a modify not sent yet never goes ahead of a cancel (D-59)
   for (Pending& p : pending_) {
     if (p.handle == handle && !p.done && !p.sent) {
       ask_hold(p);
@@ -406,6 +426,207 @@ bool OrderRouter::cancel(OrderHandle handle) noexcept {
   CancelAll ignored;
   drain_cancels(ignored);
   return true;
+}
+
+// ---- modify (D-59) ----
+
+// A cancel is queued, asked (recorded or not, and whatever a fill has made the status since) or pending, or
+// the order has ended. A refused cancel clears the OMS's flag, so the order can be modified again.
+bool OrderRouter::ending(OrderHandle handle) const noexcept {
+  const Order& order = oms_->order(handle);
+  return is_terminal(order.status) || order.status == OrderStatus::kCancelPending || order.cancel_asked ||
+         std::ranges::find(cancels_, handle) != cancels_.end();
+}
+
+// Why this approval can't go to this order, as static text; empty if nothing is against it.
+std::string_view OrderRouter::modify_refusal(OrderHandle handle,
+                                             const risk::ApprovedModify& approved) const noexcept {
+  if (approved.spent()) {
+    return "router: the modify approval was moved from";
+  }
+  if (handle >= oms_->size()) {
+    return "router: no such order";
+  }
+  const Order& order = oms_->order(handle);
+  if (approved.order().is_paper.paper() != (venue_ == Venue::kPaper)) {
+    return "router: paper and live don't mix";
+  }
+  if (order.needs_reconcile) {
+    return "router: a restored order isn't modified before it is reconciled";
+  }
+  if (order.details.slice_parent.has_value() || order.details.slice.sliced()) {
+    return "router: a slice child isn't modified";
+  }
+  if (order.status != OrderStatus::kSent && order.status != OrderStatus::kOpen &&
+      order.status != OrderStatus::kPartiallyFilled) {
+    return "router: the order isn't working";
+  }
+  if (ending(handle)) {
+    return "router: the order is being cancelled";
+  }
+  if (order.modify_out || std::ranges::any_of(mods_, [handle](const PendingModify& m) {
+        return m.handle == handle && !m.done && !m.sent;  // a sent one is out only while the OMS says so
+      })) {
+    return "router: a modify is already out for this order";
+  }
+  return {};
+}
+
+// NOLINTNEXTLINE(bugprone-exception-escape): mods_ is reserved at the OMS's capacity, one entry per order
+std::expected<void, Error> OrderRouter::modify(OrderHandle handle, risk::ApprovedModify approved) noexcept {
+  drain_refused();
+  const auto refuse = [](std::string_view why) {
+    return std::unexpected(Error{ErrorCode::kInvalidArgument, why});
+  };
+  if (const std::string_view why = modify_refusal(handle, approved); !why.empty()) {
+    return refuse(why);
+  }
+  const Order& order = oms_->order(handle);
+  if (mods_.size() >= oms_->capacity()) {
+    return std::unexpected(Error{ErrorCode::kCapacityExceeded, "router: modify queue full"});
+  }
+  const risk::ModifyRequest& request = approved.request();
+  OrderDetails expected = order.details;
+  expected.qty = request.qty != 0 ? request.qty : expected.qty;
+  expected.price = request.price.has_value() ? request.price : expected.price;
+  expected.trigger_price = request.trigger.has_value() ? request.trigger : expected.trigger_price;
+  if (request.qty < 0 || !(approved.order() == expected) ||
+      (!approved.broker_order_id().empty() && !order.broker_order_id.empty() &&
+       approved.broker_order_id() != order.broker_order_id)) {
+    return refuse("router: the modify approval is for another order");
+  }
+  if (const Nanos age = oms_->clock().monotonic() - approved.stamp().monotonic;
+      age < 0 || age > approval_max_age_ || paused_since(approved.stamp())) {
+    ++stale_modify_approvals_;
+    if (quill::Logger* logger = log::engine(); logger != nullptr) {
+      LOG_WARNING(logger, "a modify approval was stale and was refused: nothing was recorded");
+    }
+    return std::unexpected(Error{ErrorCode::kApprovalStale, "R-APPROVAL-STALE"});
+  }
+  // An earlier modify of this order that the broker has answered is finished, whether or not a poll has said
+  // so yet: it must not be taken for the new one.
+  std::erase_if(mods_, [handle](const PendingModify& m) { return m.handle == handle && m.sent; });
+  PendingModify mod{.handle = handle, .approved = std::move(approved)};
+  if (order.status != OrderStatus::kSent) {
+    const risk::ModifyRequest& asked = mod.approved.request();  // not `request`: that was moved from
+    const auto recorded = oms_->apply(handle, OrderEvent::kModifyRequest,
+                                      {.modified_qty = asked.qty,
+                                       .modified_price = asked.price,
+                                       .modified_trigger = asked.trigger,
+                                       .gate = mod.approved.stamp()});
+    if (!recorded.has_value()) {
+      return std::unexpected(recorded.error());  // never queued, so never sent
+    }
+    mod.recorded = true;
+    mod.ticket = sink_->pushed();
+  }  // a SENT order's modify is held until the ack (D-47): poll records it then
+  mods_.push_back(std::move(mod));
+  return {};
+}
+
+void OrderRouter::withdraw_modify(PendingModify& mod, std::string_view reason) noexcept {
+  mod.withdraw = reason;
+  if (!mod.recorded || !oms_->order(mod.handle).modify_out) {
+    mod.done = true;  // nothing was recorded, or the answer is in already
+    ++modifies_dropped_;
+    return;
+  }
+  const auto rejected = oms_->apply(mod.handle, OrderEvent::kModifyReject, {.reason_code = reason});
+  if (rejected.has_value() || rejected.error().code != ErrorCode::kCapacityExceeded) {
+    mod.done = true;  // a full sink leaves it for the next poll; it is never sent either way
+    ++modifies_dropped_;
+  }
+}
+
+void OrderRouter::withdraw_modifies_of(OrderHandle handle) noexcept {
+  for (PendingModify& m : mods_) {
+    if (m.handle == handle && !m.done && !m.sent) {
+      withdraw_modify(m, kModifyWithdrawn);
+    }
+  }
+}
+
+namespace {
+[[nodiscard]] std::string_view modify_expiry(std::string_view order_reason) noexcept {
+  return order_reason == kExpiredAfterPause ? kModifyExpiredAfterPause : kModifyExpiredInQueue;
+}
+}  // namespace
+
+bool OrderRouter::advance_modify(PendingModify& mod, Nanos now) noexcept {
+  const Order& order = oms_->order(mod.handle);
+  if (mod.sent) {  // the answer comes through the OMS's events
+    mod.done = !order.modify_out || is_terminal(order.status);
+    return true;
+  }
+  if (!mod.withdraw.empty()) {
+    withdraw_modify(mod, mod.withdraw);
+    return true;
+  }
+  if (!mod.recorded) {
+    const OrderStatus status = order.status;
+    const bool gone = ending(mod.handle) || status == OrderStatus::kUnknown || order.needs_reconcile;
+    if (gone || !overdue_at(mod.approved.stamp(), mod.expire_after_pause, now).empty()) {
+      mod.done = true;  // the order ended, or waited too long for its ack: nothing was recorded
+      ++modifies_dropped_;
+      return true;
+    }
+    if (status == OrderStatus::kSent) {
+      return true;  // held until the ack has moved it to OPEN (D-47)
+    }
+    const risk::ModifyRequest& request = mod.approved.request();
+    const auto recorded = oms_->apply(mod.handle, OrderEvent::kModifyRequest,
+                                      {.modified_qty = request.qty,
+                                       .modified_price = request.price,
+                                       .modified_trigger = request.trigger,
+                                       .gate = mod.approved.stamp()});
+    if (!recorded.has_value()) {
+      if (recorded.error().code != ErrorCode::kCapacityExceeded) {
+        mod.done = true;  // the log refused it (ADR-027) or the order moved on: it won't change by waiting
+        ++modifies_dropped_;
+      }
+      return true;  // a full sink: try again on the next poll; nothing is sent
+    }
+    mod.recorded = true;
+    mod.ticket = sink_->pushed();
+  }
+  if (ending(mod.handle) || is_terminal(order.status) || order.status == OrderStatus::kUnknown) {
+    withdraw_modify(mod, kModifyWithdrawn);
+    return true;
+  }
+  if (order.filled_qty >= order.qty_before_modify ||
+      (order.modify_qty != 0 && order.modify_qty <= order.filled_qty)) {
+    withdraw_modify(mod, kModifyTooLate);  // nothing left to change: the broker would only refuse it
+    return true;
+  }
+  if (const std::string_view late = overdue_at(mod.approved.stamp(), mod.expire_after_pause, now);
+      !late.empty()) {
+    withdraw_modify(mod, modify_expiry(late));
+    return true;
+  }
+  if (sink_->durable() < mod.ticket || !sink_->healthy()) {
+    return false;  // persist before send (ADR-025); later requests have later tickets
+  }
+  const OrderDetails& details = mod.approved.order();
+  if (!has_token(details, oms_->clock().monotonic(), limits_->ops_cap(details.account_id))) {
+    return true;  // waits for a token; the queue age above still applies
+  }
+  if (!sender_->modify(mod.approved)) {
+    return false;
+  }
+  take_token(details, oms_->clock().monotonic());
+  mod.sent = true;
+  ++modifies_sent_;
+  return true;
+}
+
+void OrderRouter::drain_modifies() noexcept {
+  const Nanos now = oms_->clock().monotonic();
+  for (PendingModify& m : mods_) {
+    if (!m.done && !advance_modify(m, now)) {
+      break;
+    }
+  }
+  std::erase_if(mods_, [](const PendingModify& m) { return m.done; });
 }
 
 OrderRouter::Recovery OrderRouter::unresolved(OrderHandle handle) {
@@ -455,12 +676,59 @@ OrderRouter::Recovery OrderRouter::reconcile_unknown(OrderHandle handle, const B
   return oms_->apply(handle, event, details).has_value() ? Recovery::kResolved : unresolved(handle);
 }
 
+namespace {
+using BrokerState = BrokerOrderView::State;
+
+[[nodiscard]] bool broker_working(const BrokerOrderView& broker) noexcept {
+  return broker.state == BrokerState::kOpen || broker.state == BrokerState::kPartiallyFilled;
+}
+
+// BrokerOrderView: a price or trigger that is absent or 0 is one the adapter didn't say.
+[[nodiscard]] bool said(const std::optional<Price>& price) noexcept {
+  return price.has_value() && price->units() > 0;
+}
+
+[[nodiscard]] bool differs(const std::optional<Price>& broker, const std::optional<Price>& ours) noexcept {
+  return said(broker) && broker != ours;
+}
+
+// A row that may hold a change still out at the broker, which a restored order doesn't know about: a
+// modify's (the higher qty, the old price), one caught out with a cancel, or one a fill moved on to
+// PARTIALLY_FILLED. An OPEN row never does: a modify's request is durable before it is sent (ADR-025).
+[[nodiscard]] bool mid_change(OrderStatus status) noexcept {
+  return status == OrderStatus::kModifyPending || status == OrderStatus::kCancelPending ||
+         status == OrderStatus::kPartiallyFilled;
+}
+
+// ADR-029, amended a third time (owner, 2026-11-29): for an order the broker still has working, its book must
+// agree with ours on price and trigger, and for one restored mid-change it must say qty, and price and
+// trigger where the order type has them. Otherwise recovery holds the order (fail closed).
+[[nodiscard]] bool book_settles(const Order& order, const BrokerOrderView& broker) noexcept {
+  const OrderDetails& ours = order.details;
+  if (differs(broker.price, ours.price) || differs(broker.trigger_price, ours.trigger_price)) {
+    return false;
+  }
+  if (!mid_change(order.status)) {
+    return true;
+  }
+  const bool priced = ours.order_type == OrderType::kLimit || ours.order_type == OrderType::kSl;
+  const bool triggered = ours.order_type == OrderType::kSl || ours.order_type == OrderType::kSlM;
+  return broker.qty > 0 && (!priced || said(broker.price)) && (!triggered || said(broker.trigger_price));
+}
+}  // namespace
+
 OrderRouter::Recovery OrderRouter::catch_up(OrderHandle handle, const BrokerOrderView& broker) {
   using State = BrokerOrderView::State;
   const OrderStatus before = oms_->order(handle).status;
+  if (broker_working(broker) && !book_settles(oms_->order(handle), broker)) {
+    return unresolved(handle);
+  }
   const bool broker_gave_values =
       broker.qty > 0 || broker.price.has_value() || broker.trigger_price.has_value();
-  if (before == OrderStatus::kModifyPending && broker_gave_values) {
+  if (before == OrderStatus::kModifyPending && broker.state != State::kCancelled && broker_gave_values) {
+    if (broker.qty > oms_->order(handle).details.qty) {
+      return unresolved(handle);  // the row holds the higher of the old and new qty: this one isn't ours
+    }
     // The answer to the modify may have been lost in the crash: the book says how it ended.
     if (!oms_->apply(handle, OrderEvent::kModifyConfirm,
                      {.modified_qty = broker.qty,
@@ -469,9 +737,12 @@ OrderRouter::Recovery OrderRouter::catch_up(OrderHandle handle, const BrokerOrde
              .has_value()) {
       return unresolved(handle);
     }
-  } else if ((before == OrderStatus::kOpen || before == OrderStatus::kPartiallyFilled) && broker.qty > 0 &&
-             broker.qty != oms_->order(handle).details.qty) {
-    return unresolved(handle);  // a modify we have no record of: never guess
+  } else if ((before == OrderStatus::kOpen || before == OrderStatus::kPartiallyFilled ||
+              before == OrderStatus::kCancelPending) &&
+             broker.qty > 0 && broker.qty != oms_->order(handle).details.qty) {
+    // A modify we have no record of, or one caught out with a cancel (ADR-029: CANCEL_PENDING's row holds the
+    // higher qty and restore doesn't know a modify is out): never guess.
+    return unresolved(handle);
   }
   const std::int32_t missed = broker.filled_qty - oms_->order(handle).filled_qty;
   if (missed < 0) {
@@ -485,16 +756,17 @@ OrderRouter::Recovery OrderRouter::catch_up(OrderHandle handle, const BrokerOrde
     return unresolved(handle);
   }
   const OrderStatus status = oms_->order(handle).status;
+  if (broker.state == State::kFilled && status != OrderStatus::kFilled) {
+    // The broker has it complete and we don't, even with every fill in (a qty we can't see, e.g. a raise
+    // refused while a cancel was out): it must not come back working. Blocked, RECON_MISMATCH.
+    return unresolved(handle);
+  }
   bool settled = true;
   if (broker.state == State::kCancelled) {
-    if (status == OrderStatus::kCancelPending) {
-      settled = oms_->apply(handle, OrderEvent::kCancelConfirm).has_value();
-    } else if (status == OrderStatus::kModifyPending) {
-      settled = oms_->apply(handle, OrderEvent::kModifyReject).has_value() &&
-                oms_->apply(handle, OrderEvent::kBrokerCancel).has_value();
-    } else {
-      settled = oms_->apply(handle, OrderEvent::kBrokerCancel).has_value();
-    }
+    // From MODIFY_PENDING too, directly (ADR-029, amended a third time): no modify answer nobody sent.
+    settled = status == OrderStatus::kCancelPending
+                  ? oms_->apply(handle, OrderEvent::kCancelConfirm).has_value()
+                  : oms_->apply(handle, OrderEvent::kBrokerCancel).has_value();
   } else if (broker.state == State::kRejected) {
     settled = oms_->apply(handle, OrderEvent::kBrokerReject, {.reason_code = kBrokerRejected}).has_value();
   } else if (status == OrderStatus::kCancelPending) {

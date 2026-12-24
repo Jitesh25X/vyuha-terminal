@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "vyuha/oms/order_router.h"
+#include "vyuha/risk/approved_modify.h"
 #include "vyuha/risk/approved_order.h"
 #include "vyuha/risk/risk_gate.h"
 
@@ -17,8 +18,10 @@ using vyuha::oms::IOrderSender;
 using vyuha::oms::Order;
 using vyuha::oms::OrderDetails;
 using vyuha::oms::OrderRouter;
+using vyuha::risk::ApprovedModify;
 using vyuha::risk::ApprovedOrder;
 using vyuha::risk::GateStamp;
+using vyuha::risk::ModifyRequest;
 using vyuha::risk::RiskGate;
 using vyuha::risk::Rule;
 
@@ -28,14 +31,29 @@ struct Bytes {
   bool spent;
 };
 
+struct ModifyBytes {
+  OrderDetails d;
+  vyuha::oms::FixedString<40> b;
+  ModifyRequest r;
+  GateStamp s;
+  bool spent;
+};
+
 #if defined(VYUHA_CASE_DERIVE)
 // A subclass that would expose the constructor.
 class Forged : public ApprovedOrder {};
 #endif
+#if defined(VYUHA_CASE_MODIFY_DERIVE)
+class ForgedModify : public ApprovedModify {};
+#endif
 
 void probe(IOrderSender& sender, OrderRouter& router, const Order& order, const OrderDetails& details,
-           const GateStamp& stamp, const ApprovedOrder& approved) {
+           const GateStamp& stamp, const ApprovedOrder& approved, ApprovedModify& modify_approval,
+           const ModifyRequest& request) {
   static_cast<void>(sender.send(approved, std::string_view{}));  // the one way in
+  static_cast<void>(sender.modify(modify_approval));             // and the one way in for a modify
+  static_cast<void>(router.modify(0, std::move(modify_approval)));
+  static_cast<void>(request);
   static_cast<void>(router);
   static_cast<void>(order);
   static_cast<void>(details);
@@ -64,6 +82,34 @@ void probe(IOrderSender& sender, OrderRouter& router, const Order& order, const 
   const Bytes raw{details, stamp, false};
   const auto forged = std::bit_cast<ApprovedOrder>(raw);  // invariant-allow: compile-fail fixture
   static_cast<void>(forged);
+#elif defined(VYUHA_CASE_MODIFY_CONSTRUCT)
+  const ApprovedModify forged(details, vyuha::oms::FixedString<40>{}, request, stamp);
+  static_cast<void>(forged);
+#elif defined(VYUHA_CASE_MODIFY_BRACE)
+  const ApprovedModify forged{details, vyuha::oms::FixedString<40>{}, request, stamp};
+  static_cast<void>(forged);
+#elif defined(VYUHA_CASE_MODIFY_DEFAULT)
+  const ApprovedModify forged;
+  static_cast<void>(forged);
+#elif defined(VYUHA_CASE_MODIFY_COPY)
+  const ApprovedModify copy = modify_approval;
+  static_cast<void>(copy);
+#elif defined(VYUHA_CASE_MODIFY_BITCAST)
+  const ModifyBytes raw{details, {}, request, stamp, false};
+  const auto forged = std::bit_cast<ApprovedModify>(raw);  // invariant-allow: compile-fail fixture
+  static_cast<void>(forged);
+#elif defined(VYUHA_CASE_MODIFY_SEND_DETAILS)
+  static_cast<void>(sender.modify(details));
+#elif defined(VYUHA_CASE_MODIFY_SEND_ORDER)
+  static_cast<void>(sender.modify(order));
+#elif defined(VYUHA_CASE_MODIFY_SEND_REQUEST)
+  static_cast<void>(sender.modify(request));
+#elif defined(VYUHA_CASE_MODIFY_ROUTER_DETAILS)
+  static_cast<void>(router.modify(0, details));
+#elif defined(VYUHA_CASE_MODIFY_ROUTER_REQUEST)
+  static_cast<void>(router.modify(0, request));
+#elif defined(VYUHA_CASE_MODIFY_ROUTER_WITHOUT_APPROVAL)
+  static_cast<void>(router.modify(0));
 #elif defined(VYUHA_CASE_PAPER_MISSING)
   const OrderDetails forgot{.qty = 1};  // no is_paper: it has no default (M2.2b)
   static_cast<void>(forgot);

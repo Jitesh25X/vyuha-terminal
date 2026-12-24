@@ -27,12 +27,17 @@ namespace vyuha::sim {
 // history, the event queue and the indexes are all sized up front. Deterministic: the same ticks, orders and
 // seed give the same events. Money is Price (int64), never a float.
 //
-// Known simplifications of M2.5a (each belongs to a later task):
-//  - Fills are for the whole remaining quantity. There are no partial fills (kPartialFill is never emitted).
+// Known simplifications (each belongs to a later task):
+//  - Fills are for the whole remaining quantity, unless SimConfig::partial_fills is on (M2.5c1): then each
+//    match fills one chunk of partial_fill_lots lots (kPartialFill) and the last chunk completes the order
+//    (kFill). There is no queue position and no depth: a chunk is whatever the config says, whatever the
+//    tick's size, and it fills at the price a whole fill would have.
 //  - No end-of-day expiry of DAY orders and no MIS auto square-off (M2.6, M2.8).
 //  - State is in memory and not persisted. After an engine restart the SimBroker holds nothing, so OMS
 //    recovery (ADR-025) finds its working orders absent. Restoring sim state from the order log is M2.6/M2.8.
-//  - No modify. No queue-position model beyond the touch probability below.
+//  - A modify (M2.5c1) takes effect at once and keeps the order's place in the instrument's FIFO (a real
+//    exchange loses time priority on a price change or a qty increase). No queue-position model beyond the
+//    touch probability below.
 //  - A stop already through its trigger when it is sent triggers at once. That is a modelling choice: a real
 //    broker may reject it (the gate's R-TRIGGER-SIDE normally prevents it).
 //  - `history` is how many ended orders are remembered (find_by_tag, a late cancel). If an OMS is ever
@@ -41,8 +46,14 @@ namespace vyuha::sim {
 inline constexpr std::uint64_t kDefaultSeed = 0x5DEECE66DULL;
 
 // Static reason texts carried by events (and recorded by the OMS as the event's reason_code).
-inline constexpr std::string_view kReasonInvalid = "SIM_INVALID";         // a malformed order
-inline constexpr std::string_view kReasonTooLate = "SIM_TOO_LATE";        // cancel of an order already ended
+inline constexpr std::string_view kReasonInvalid = "SIM_INVALID";   // a malformed order
+inline constexpr std::string_view kReasonTooLate = "SIM_TOO_LATE";  // cancel or modify of an order that ended
+// A modify to a qty at or below what has filled: the broker refuses it and the order keeps working. (The
+// OMS and the router treat that as a cancel and never send one; this is for a caller that does.)
+inline constexpr std::string_view kReasonQtyBelowFilled = "SIM_QTY_BELOW_FILLED";
+// A modify for an order the SimBroker doesn't hold (or holds as another): rejected, not refused, so one
+// order's modify never holds up the others behind it in the router.
+inline constexpr std::string_view kReasonUnknownOrder = "SIM_UNKNOWN_ORDER";
 inline constexpr std::string_view kReasonIocRemainder = "IOC_REMAINDER";  // what an IOC did not fill
 
 struct SimConfig {
@@ -58,6 +69,14 @@ struct SimConfig {
   std::uint32_t touch_fill_permille{0};
   // Seed of the generator behind the touch draws. Default kDefaultSeed.
   std::uint64_t seed{kDefaultSeed};
+  // Fill in parts (M2.5c1). Off by default, and with it off nothing here changes. On, each match of a working
+  // order (a tick that fills it, or the one evaluation on send or modify) fills at most partial_fill_lots
+  // lots (one unit where the instrument has no lot size): kPartialFill for each chunk but the last, kFill
+  // for the chunk that completes it. The model is deterministic and draws nothing from the seed; the seed
+  // still decides touches.
+  bool partial_fills{false};
+  // Lots per chunk. 1 to 100,000. Default 1.
+  std::uint32_t partial_fill_lots{1};
   // Events waiting for the core loop to drain (pop_event or apply_events). 4 to 16,777,216. Default 8,192.
   // When full the SimBroker stops matching, so a fill is never lost.
   std::size_t event_capacity{8192};
@@ -82,7 +101,8 @@ class SimRng {
   std::uint64_t state_;
 };
 
-// What the SimBroker tells the OMS, queued for the core loop to drain. kPartialFill is never used.
+// What the SimBroker tells the OMS, queued for the core loop to drain. kPartialFill is emitted only with
+// SimConfig::partial_fills; kModifyConfirm and kModifyReject answer a modify.
 // NOLINTBEGIN(readability-redundant-member-init): see OrderDetails
 struct SimEvent {
   oms::OrderEvent kind{oms::OrderEvent::kBrokerAck};
@@ -105,13 +125,18 @@ struct SimStats {
   std::uint64_t refused_tag{0};         // an unusable tag, or one held by a different client_order_id
   std::uint64_t rejected_invalid{0};    // SIM_INVALID
   std::uint64_t cancel_unknown{0};
-  std::uint64_t fills{0};
+  std::uint64_t fills{0};           // orders completed
+  std::uint64_t partial_fills{0};   // chunks that did not complete an order
+  std::uint64_t modifies{0};        // confirmed
+  std::uint64_t modify_rejects{0};  // SIM_TOO_LATE, SIM_INVALID, SIM_QTY_BELOW_FILLED
+  std::uint64_t modify_unknown{0};  // a modify for an order the SimBroker doesn't hold
   // Counted by apply_events:
   std::uint64_t unknown_orders{0};         // an event for an order the OMS doesn't know
   std::uint64_t apply_errors{0};           // Oms::apply refused the event (not a full sink)
   std::uint64_t apply_retries{0};          // the sink was full: the event stayed queued
-  std::uint64_t stale_cancel_rejects{0};   // a cancel reject the OMS had no cancel pending for (it had ended)
+  std::uint64_t stale_cancel_rejects{0};   // a cancel reject for an order with no cancel asked (it had ended)
   std::uint64_t stale_cancel_confirms{0};  // a repeated cancel confirm for an order the OMS had ended
+  std::uint64_t stale_modify_answers{0};   // a modify answer the OMS had no modify out for (already settled)
   // An event whose order the OMS knows by client_order_id but under another order id. Not applied, and not
   // dropped silently: an alert should read this, and unknown_orders, since a fill for an order the OMS
   // doesn't hold, or holds as another, is a fact someone must look at.
@@ -123,11 +148,13 @@ class SimBroker;
 // for an order the OMS doesn't know is counted and skipped. A full sink (kCapacityExceeded) leaves the event
 // queued for the next call, so a fill is never dropped; any other refusal is counted. A cancel reject for an
 // order the OMS has already ended (the fill or the cancel came first) is a race and not a transition: it is
-// counted (stale_cancel_rejects) and not applied, as is one for an order with no cancel pending. An event
+// counted (stale_cancel_rejects) and not applied, as is one for an order whose cancel nobody asked. An event
 // whose order id differs from the OMS's order under that client_order_id is counted (mismatched_orders) and
-// not applied. The router records no CANCEL_REQUEST for a SENT order, so a cancel confirm for an order in
-// SENT, OPEN or PARTIALLY_FILLED is applied as kBrokerCancel (legal from all three); in CANCEL_PENDING it is
-// kCancelConfirm; for an order already ended it is counted (stale_cancel_confirms). While the OMS still has
+// not applied. Which cancel a confirm is, the OMS says (oms::awaits_cancel_answer, ADR-029 amendment): in
+// CANCEL_PENDING, or in OPEN, PARTIALLY_FILLED or MODIFY_PENDING with the order's cancel asked (a fill moved
+// it on, or the full order log left CANCEL_REQUEST unrecorded), it is kCancelConfirm, the requested cancel;
+// in SENT, OPEN, PARTIALLY_FILLED or MODIFY_PENDING with no cancel asked it is kBrokerCancel, the broker's
+// own; for an order already ended it is counted (stale_cancel_confirms). While the OMS still has
 // the order as APPROVED (the router's record_sent is being retried) the pump stops and keeps the event
 // queued, counted in apply_retries, so an ack is never applied before SENT. Returns how many events the OMS
 // took.
@@ -179,6 +206,18 @@ class SimBroker final : public oms::IOrderSender, public oms::IBrokerOrderBook {
   // (still in the history): kCancelReject SIM_TOO_LATE, true. Unknown: false. A full event queue: false,
   // retry later.
   [[nodiscard]] bool cancel(const oms::Order& order) noexcept override;
+  // A modify of qty and/or price and/or trigger, found by client_order_id like cancel (and, when both sides
+  // have one, the broker_order_id must match). false, changing nothing: a spent approval, a live order, a
+  // full event queue (busy: try again; the router holds every modify behind it). An order the SimBroker
+  // doesn't hold, or holds under another broker_order_id: kModifyReject SIM_UNKNOWN_ORDER, true, so one order
+  // never stalls the others. A working order: the new values apply at once, kModifyConfirm, and the order is
+  // evaluated once against the last tick as on send, so a LIMIT whose price now crosses the book fills at
+  // once (kFill, or the first chunk with partial fills). An order that has ended (filled, cancelled,
+  // rejected, still in the history): kModifyReject SIM_TOO_LATE, true. A qty at or below what has filled:
+  // kModifyReject SIM_QTY_BELOW_FILLED and the order keeps working (what a real broker does with it; the
+  // router never sends one). A malformed change (a price on a MARKET or SL-M order, a trigger on a non-stop,
+  // a value <= 0): kModifyReject SIM_INVALID. Never changes the order's side, type or instrument.
+  [[nodiscard]] bool modify(const risk::ApprovedModify& approved) noexcept override;
 
   // IBrokerOrderBook. Every order with the tag, working or in the history. An unknown tag is an empty list.
   // The book can always be read, so this never returns an error. Not for the core thread's hot path.
@@ -201,6 +240,7 @@ class SimBroker final : public oms::IOrderSender, public oms::IBrokerOrderBook {
   //  - SL / SL-M: BUY triggers when ltp >= trigger, SELL when ltp <= trigger, then SL-M becomes a MARKET
   //    order and SL a LIMIT at its price. One that can't fill on that tick keeps working as the converted
   //    order.
+  //  - With partial_fills each of these fills one chunk, not the whole remainder; the last one completes.
   //  - IOC is evaluated once, on send; whatever isn't filled is cancelled (kBrokerCancel, IOC_REMAINDER).
   bool on_tick(const md::Tick& tick) noexcept;
 
@@ -274,7 +314,13 @@ class SimBroker final : public oms::IOrderSender, public oms::IBrokerOrderBook {
   void retire(std::int32_t working_idx, State to) noexcept;
   void link_inst(std::size_t bucket, std::int32_t idx) noexcept;
   void unlink_inst(std::size_t bucket, std::int32_t idx) noexcept;
+  // One match: all that is left, or with partial fills one chunk. true if it completed the order.
+  [[nodiscard]] bool fill(std::int32_t idx, Price price) noexcept;
+  // With partial fills: the units one match fills, partial_fill_lots lots of the instrument (one unit a lot
+  // where it has no lot size).
+  [[nodiscard]] std::int32_t chunk_of(const Rec& r) const noexcept;
   void complete(std::int32_t idx, Price price) noexcept;
+  static void note_fill(Rec& r, std::int32_t qty, Price price) noexcept;
   [[nodiscard]] std::optional<Price> match(Rec& rec, const md::Tick& tick) noexcept;
   [[nodiscard]] const md::Tick* usable_tick(std::int64_t instrument_id) const noexcept;
 

@@ -42,7 +42,12 @@ const std::map<std::pair<OrderStatus, OrderEvent>, OrderStatus>& listed() {
       {{kCancelPending, E::kCancelReject}, kOpen},
       {{kModifyPending, E::kPartialFill}, kPartiallyFilled},
       {{kModifyPending, E::kFill}, kFilled},
+      // A modify's answer: the table says OPEN; Oms makes it PARTIALLY_FILLED for an order that has traded,
+      // or FILLED once fills reach its qty (ADR-029, amended again; tested apart, and by the oracle below).
       {{kModifyPending, E::kModifyReject}, kOpen},
+      {{kModifyPending, E::kCancelRequest}, kCancelPending},  // ADR-029: the modify stays out
+      {{kModifyPending, E::kBrokerCancel},
+       kCancelled},  // ADR-029 amendment: a broker fact; the modify stays out
       {{kOpen, E::kBrokerCancel}, kCancelled},
       {{kPartiallyFilled, E::kBrokerCancel}, kCancelled},
       {{kOpen, E::kBrokerReject}, kBrokerRejected},
@@ -67,6 +72,21 @@ const std::map<std::pair<OrderStatus, OrderEvent>, OrderStatus>& listed() {
       {{kUnknown, E::kReconcileFilled}, kFilled},
       {{kUnknown, E::kReconcileCancelled}, kCancelled},
       {{kUnknown, E::kReconcileRejected}, kBrokerRejected},
+  };
+  return table;
+}
+
+// ADR-029 amendment (owner, 2026-11-29): rows the PRD lists only while the order's cancel is asked
+// (Order::cancel_asked). The confirm ends it as the requested cancel; the value for a reject means "the
+// status stays". Without the flag these are not in the table above, so they are illegal.
+const std::map<std::pair<OrderStatus, OrderEvent>, OrderStatus>& when_cancel_asked() {
+  static const std::map<std::pair<OrderStatus, OrderEvent>, OrderStatus> table{
+      {{kOpen, E::kCancelConfirm}, kCancelled},
+      {{kPartiallyFilled, E::kCancelConfirm}, kCancelled},
+      {{kModifyPending, E::kCancelConfirm}, kCancelled},
+      {{kOpen, E::kCancelReject}, kOpen},
+      {{kPartiallyFilled, E::kCancelReject}, kPartiallyFilled},
+      {{kModifyPending, E::kCancelReject}, kModifyPending},
   };
   return table;
 }
@@ -193,6 +213,258 @@ struct Live {
                      {.fill_qty = n, .fill_price = kFillPrice, .broker_trade_id = trade});
   }
 };
+
+// ---- ADR-029: a cancel while a modify is pending ----
+
+struct CancelDuringModify : Live {
+  CancelDuringModify() {
+    EXPECT_EQ(oms.apply(handle, E::kModifyRequest, {.modified_qty = 6, .modified_price = kNewPrice}),
+              kModifyPending);
+    EXPECT_EQ(oms.apply(handle, E::kCancelRequest), kCancelPending);  // recorded, as for an OPEN order
+  }
+  static constexpr Price kNewPrice = Price::from_units(1'100'000);
+};
+
+TEST(OmsModifyCancel, TheRequestIsRecordedFromModifyPendingAndTheModifyStaysOut) {
+  CancelDuringModify c;
+  EXPECT_EQ(c.sink.events.back().from, kModifyPending);
+  EXPECT_EQ(c.sink.events.back().to, kCancelPending);
+  EXPECT_TRUE(c.order().modify_out);
+  EXPECT_EQ(c.order().details.qty, 10);  // the higher of the two while it is out
+}
+
+TEST(OmsModifyCancel, TheModifyConfirmedThenTheCancelConfirmedEndsCancelledAsRequested) {
+  CancelDuringModify c;
+  EXPECT_EQ(c.oms.apply(c.handle, E::kModifyConfirm), kCancelPending);  // status unchanged
+  EXPECT_EQ(c.order().details.qty, 6);
+  EXPECT_EQ(c.order().details.price, CancelDuringModify::kNewPrice);
+  EXPECT_FALSE(c.order().modify_out);
+  EXPECT_EQ(c.oms.apply(c.handle, E::kCancelConfirm), kCancelled);
+  EXPECT_EQ(c.sink.events.back().from, kCancelPending);  // a requested cancel, not BROKER_CANCEL
+  EXPECT_EQ(c.oms.illegal_transitions(), 0U);
+}
+
+TEST(OmsModifyCancel, TheModifyRejectedLeavesQtyAndPriceAndTheStatus) {
+  CancelDuringModify c;
+  EXPECT_EQ(c.oms.apply(c.handle, E::kModifyReject, {.reason_code = "X"}), kCancelPending);
+  EXPECT_EQ(c.order().details.qty, 10);
+  EXPECT_EQ(c.order().details.price, Price::from_units(1'000'000));
+  EXPECT_FALSE(c.order().modify_out);
+  EXPECT_EQ(c.oms.apply(c.handle, E::kCancelConfirm), kCancelled);
+  EXPECT_EQ(c.oms.illegal_transitions(), 0U);
+}
+
+TEST(OmsModifyCancel, TheCancelConfirmedFirstThenTheModifysAnswerIsStillRecorded) {
+  CancelDuringModify c;
+  EXPECT_EQ(c.oms.apply(c.handle, E::kCancelConfirm), kCancelled);
+  EXPECT_TRUE(c.order().modify_out);
+  EXPECT_EQ(c.oms.apply(c.handle, E::kModifyReject, {.reason_code = "SIM_TOO_LATE"}), kCancelled);
+  EXPECT_FALSE(c.order().modify_out);
+  EXPECT_EQ(c.oms.illegal_transitions(), 0U);
+}
+
+TEST(OmsModifyCancel, ACancelRejectGoesBackToModifyPendingWhileTheModifyIsUnanswered) {
+  CancelDuringModify c;
+  EXPECT_EQ(c.oms.apply(c.handle, E::kCancelReject), kModifyPending);
+  EXPECT_TRUE(c.order().modify_out);
+  EXPECT_EQ(c.oms.apply(c.handle, E::kModifyConfirm), kOpen);
+  EXPECT_EQ(c.order().details.qty, 6);
+  EXPECT_EQ(c.oms.illegal_transitions(), 0U);
+}
+
+TEST(OmsModifyCancel, ACancelRejectAfterTheModifyWasAnsweredGoesToOpenOrPartiallyFilled) {
+  {
+    CancelDuringModify c;
+    ASSERT_TRUE(c.oms.apply(c.handle, E::kModifyConfirm));
+    EXPECT_EQ(c.oms.apply(c.handle, E::kCancelReject), kOpen);
+  }
+  {
+    Live l;
+    ASSERT_EQ(l.fill(3, "T1"), kPartiallyFilled);
+    ASSERT_TRUE(l.oms.apply(l.handle, E::kCancelRequest));
+    EXPECT_EQ(l.oms.apply(l.handle, E::kCancelReject), kPartiallyFilled);  // it has traded: not OPEN
+  }
+  {
+    CancelDuringModify c;  // and a modify rejected, with no fill
+    ASSERT_TRUE(c.oms.apply(c.handle, E::kModifyReject, {.reason_code = "X"}));
+    EXPECT_EQ(c.oms.apply(c.handle, E::kCancelReject), kOpen);
+  }
+  {
+    // A fill before the modify: the cancel is asked from MODIFY_PENDING, the modify is rejected, then the
+    // cancel. The order has traded, so it goes back to PARTIALLY_FILLED, never OPEN.
+    Live l;
+    ASSERT_EQ(l.fill(3, "T1"), kPartiallyFilled);
+    ASSERT_EQ(l.oms.apply(l.handle, E::kModifyRequest, {.modified_qty = 6}), kModifyPending);
+    ASSERT_EQ(l.oms.apply(l.handle, E::kCancelRequest), kCancelPending);
+    ASSERT_EQ(l.oms.apply(l.handle, E::kModifyConfirm), kCancelPending);
+    EXPECT_EQ(l.oms.apply(l.handle, E::kCancelReject), kPartiallyFilled);
+    EXPECT_EQ(l.order().filled_qty, 3);
+    EXPECT_EQ(l.order().details.qty, 6);
+  }
+  {
+    // A fill while the cancel is pending moves the order to PARTIALLY_FILLED; the cancel is still asked, so
+    // the broker's refusal is recorded there and the status stays (ADR-029 amendment).
+    CancelDuringModify c;
+    ASSERT_EQ(c.fill(2, "T1"), kPartiallyFilled);
+    ASSERT_EQ(c.oms.apply(c.handle, E::kModifyReject, {.reason_code = "X"}), kPartiallyFilled);
+    EXPECT_EQ(c.oms.apply(c.handle, E::kCancelReject), kPartiallyFilled);
+    EXPECT_EQ(c.oms.illegal_transitions(), 0U);
+  }
+}
+
+// The rows that hold only while a cancel is asked, each with and without the flag; the flag can be set with
+// no event (a full order log), and a refusal clears it.
+TEST(OmsModifyCancel, TheCancelAskedRowsHoldOnlyWhileTheCancelIsAsked) {
+  for (const auto& [row, to] : when_cancel_asked()) {
+    const auto& [from, event] = row;
+    for (const bool asked : {false, true}) {
+      Live l;
+      if (from == kPartiallyFilled) {
+        ASSERT_EQ(l.fill(3, "T1"), kPartiallyFilled);
+      } else if (from == kModifyPending) {
+        ASSERT_EQ(l.oms.apply(l.handle, E::kModifyRequest, {.modified_qty = 6}), kModifyPending);
+      }
+      ASSERT_EQ(l.order().status, from);
+      if (asked) {
+        l.sink.full = true;  // nothing is recorded: the flag alone says it
+        l.oms.note_cancel_asked(l.handle);
+        l.sink.full = false;
+      }
+      EXPECT_EQ(l.order().cancel_asked, asked);
+      const auto result = l.oms.apply(l.handle, event);
+      if (!asked) {
+        EXPECT_FALSE(result.has_value()) << to_string(from) << " event " << static_cast<int>(event);
+        EXPECT_EQ(l.oms.illegal_transitions(), 1U);
+        continue;
+      }
+      EXPECT_EQ(result, to) << to_string(from) << " event " << static_cast<int>(event);
+      EXPECT_EQ(l.sink.events.back().from, from);
+      EXPECT_EQ(l.order().cancel_asked, event != E::kCancelReject);
+      EXPECT_EQ(l.oms.illegal_transitions(), 0U);
+    }
+  }
+  Live l;  // an ended order can't be marked
+  ASSERT_EQ(l.fill(10, "T1"), kFilled);
+  l.oms.note_cancel_asked(l.handle);
+  EXPECT_FALSE(l.order().cancel_asked);
+}
+
+// ADR-029, amended again: a modify's answer returns an order that has traded to PARTIALLY_FILLED, never OPEN,
+// so a post-ack RMS reject (only from an untraded OPEN order) is not accepted for it.
+TEST(OmsModifyCancel, AModifyAnswerOnAnOrderThatHasTradedReturnsItToPartiallyFilled) {
+  for (const bool confirmed : {true, false}) {
+    Live l;
+    ASSERT_EQ(l.fill(3, "T1"), kPartiallyFilled);
+    ASSERT_EQ(l.oms.apply(l.handle, E::kModifyRequest, {.modified_qty = 6}), kModifyPending);
+    const OrderEvent answer = confirmed ? E::kModifyConfirm : E::kModifyReject;
+    EXPECT_EQ(l.oms.apply(l.handle, answer, {.reason_code = confirmed ? "" : "X"}), kPartiallyFilled);
+    EXPECT_EQ(l.order().details.qty, confirmed ? 6 : 10);
+    EXPECT_FALSE(l.oms.apply(l.handle, E::kBrokerReject, {.reason_code = "RMS"}));
+    EXPECT_EQ(l.order().status, kPartiallyFilled);
+    EXPECT_EQ(l.oms.illegal_transitions(), 1U);
+  }
+  Live l;  // nothing filled: OPEN, as before
+  ASSERT_TRUE(l.oms.apply(l.handle, E::kModifyRequest, {.modified_qty = 6}));
+  EXPECT_EQ(l.oms.apply(l.handle, E::kModifyConfirm), kOpen);
+}
+
+// ADR-029, amended again: a cancel reject the adapter gave no reason for says CANCEL_REJECTED, so the log can
+// rebuild the cancel-asked flag; an adapter's own reason is kept.
+TEST(OmsModifyCancel, ACancelRejectWithNoReasonIsRecordedAsCancelRejected) {
+  {
+    Live l;
+    ASSERT_TRUE(l.oms.apply(l.handle, E::kCancelRequest));
+    ASSERT_EQ(l.oms.apply(l.handle, E::kCancelReject), kOpen);
+    EXPECT_EQ(l.sink.events.back().reason_code.view(), "CANCEL_REJECTED");
+  }
+  {
+    Live l;
+    ASSERT_TRUE(l.oms.apply(l.handle, E::kCancelRequest));
+    ASSERT_EQ(l.fill(2, "T1"), kPartiallyFilled);
+    ASSERT_EQ(l.oms.apply(l.handle, E::kCancelReject, {.reason_code = "SIM_TOO_LATE"}), kPartiallyFilled);
+    EXPECT_EQ(l.sink.events.back().reason_code.view(), "SIM_TOO_LATE");
+  }
+}
+
+// ADR-029 amendment: a broker cancel nobody asked for while a modify is pending ends the order, and the
+// modify's late answer is still legal on it.
+TEST(OmsModifyCancel, ABrokerCancelDuringAModifyEndsItAndTheModifysLateAnswerIsStillApplied) {
+  for (const bool confirmed : {true, false}) {
+    Live l;
+    ASSERT_EQ(l.oms.apply(l.handle, E::kModifyRequest,
+                          {.modified_qty = 6, .modified_price = CancelDuringModify::kNewPrice}),
+              kModifyPending);
+    EXPECT_EQ(l.oms.apply(l.handle, E::kBrokerCancel, {.reason_code = "IOC_REMAINDER"}), kCancelled);
+    EXPECT_EQ(l.sink.events.back().from, kModifyPending);
+    EXPECT_EQ(l.sink.events.back().reason_code.view(), "IOC_REMAINDER");
+    EXPECT_TRUE(l.order().modify_out);
+    const OrderEvent answer = confirmed ? E::kModifyConfirm : E::kModifyReject;
+    EXPECT_EQ(l.oms.apply(l.handle, answer, {.reason_code = confirmed ? "" : "TOO_LATE"}), kCancelled);
+    EXPECT_FALSE(l.order().modify_out);
+    EXPECT_EQ(l.order().details.qty, confirmed ? 6 : 10);
+    EXPECT_EQ(l.oms.illegal_transitions(), 0U);
+  }
+  Live l;  // with no reason given, the log says who cancelled
+  ASSERT_TRUE(l.oms.apply(l.handle, E::kModifyRequest, {.modified_qty = 6}));
+  EXPECT_EQ(l.oms.apply(l.handle, E::kBrokerCancel), kCancelled);
+  EXPECT_EQ(l.sink.events.back().reason_code.view(), "BROKER_CANCEL");
+}
+
+// ADR-029 amendment (3): a cancel confirm for an order whose cancel was asked is the requested cancel, even
+// once a fill has moved it to PARTIALLY_FILLED, and the log says so.
+TEST(OmsModifyCancel, ACancelConfirmAfterAFillMovedTheOrderOnIsTheRequestedCancel) {
+  {
+    Live l;
+    ASSERT_TRUE(l.oms.apply(l.handle, E::kCancelRequest));
+    ASSERT_EQ(l.fill(4, "T1"), kPartiallyFilled);
+    EXPECT_EQ(l.oms.apply(l.handle, E::kCancelConfirm), kCancelled);
+    EXPECT_EQ(l.sink.events.back().from, kPartiallyFilled);
+    EXPECT_EQ(l.sink.events.back().reason_code.view(), "CANCEL_REQUESTED");
+    EXPECT_EQ(l.order().filled_qty, 4);
+  }
+  {
+    Live l;  // a plain requested cancel says so too
+    ASSERT_TRUE(l.oms.apply(l.handle, E::kCancelRequest));
+    EXPECT_EQ(l.oms.apply(l.handle, E::kCancelConfirm), kCancelled);
+    EXPECT_EQ(l.sink.events.back().reason_code.view(), "CANCEL_REQUESTED");
+  }
+  {
+    Live l;  // nobody asked: still illegal, as before
+    ASSERT_EQ(l.fill(4, "T1"), kPartiallyFilled);
+    EXPECT_FALSE(l.oms.apply(l.handle, E::kCancelConfirm));
+    EXPECT_FALSE(l.oms.apply(l.handle, E::kCancelReject));
+    EXPECT_EQ(l.oms.illegal_transitions(), 2U);
+  }
+}
+
+TEST(OmsModifyCancel, AFillInCancelPendingWithAModifyOutIsStillAFact) {
+  CancelDuringModify c;
+  EXPECT_EQ(c.fill(4, "T1"), kPartiallyFilled);  // ADR-024: the fill raced the cancel
+  EXPECT_EQ(c.order().filled_qty, 4);
+  EXPECT_TRUE(c.order().modify_out);
+  EXPECT_EQ(c.oms.apply(c.handle, E::kModifyConfirm), kPartiallyFilled);  // late answer: qty 6, status stays
+  EXPECT_EQ(c.order().details.qty, 6);
+  EXPECT_EQ(c.oms.apply(c.handle, E::kBrokerCancel), kCancelled);
+  EXPECT_EQ(c.oms.illegal_transitions(), 0U);
+  EXPECT_EQ(c.oms.recon_mismatches(), 0U);
+}
+
+TEST(OmsModifyCancel, AFillThatCompletesTheOldQtyInCancelPendingWithARaiseOutIsPartialNotFilled) {
+  Live l;
+  ASSERT_TRUE(l.oms.apply(l.handle, E::kModifyRequest, {.modified_qty = 20}));
+  ASSERT_TRUE(l.oms.apply(l.handle, E::kCancelRequest));
+  EXPECT_EQ(l.fill(10, "T1"), kPartiallyFilled);  // 10 of the raised 20
+  EXPECT_EQ(l.oms.apply(l.handle, E::kModifyReject, {.reason_code = "X"}),
+            kFilled);  // the answer completes it
+  EXPECT_EQ(l.oms.illegal_transitions(), 0U);
+}
+
+TEST(OmsModifyCancel, AStaleModifyAnswerInCancelPendingWithNoModifyOutIsStillIllegal) {
+  Live l;
+  ASSERT_TRUE(l.oms.apply(l.handle, E::kCancelRequest));
+  EXPECT_FALSE(l.oms.apply(l.handle, E::kModifyConfirm));
+  EXPECT_EQ(l.oms.illegal_transitions(), 1U);
+}
 
 // One trade delivered by both postback and WebSocket must not count twice (positions read fill_qty).
 TEST(OmsTradeIds, ADuplicateTradeCountsOnceAndIsRecordedWithoutShares) {
@@ -417,17 +689,84 @@ TEST(OrderState, StatusNamesRoundTrip) {
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): one property, and its oracle is the point
-// The PRD's row for a modify's answer: OPEN, or FILLED if fills already reach the resulting qty.
+// The PRD's row for a modify's answer: OPEN, PARTIALLY_FILLED if it has fills, or FILLED if fills already
+// reach the resulting qty.
 OrderStatus status_after(OrderStatus listed_status, OrderEvent event, const Order& before,
                          const Order& after) {
   const bool answer = event == E::kModifyConfirm || event == E::kModifyReject;
-  return answer && before.filled_qty >= after.details.qty ? kFilled : listed_status;
+  if (event == E::kCancelReject) {  // ADR-029: back to what it would have been; an order that traded is PF
+    if (before.modify_out) {
+      return kModifyPending;
+    }
+    return before.filled_qty > 0 ? kPartiallyFilled : kOpen;
+  }
+  if (answer && before.filled_qty >= after.details.qty) {
+    return kFilled;
+  }
+  // A modify's answer returns an order that has traded to PARTIALLY_FILLED (ADR-029, amended again).
+  return answer && listed_status == kOpen && before.filled_qty > 0 ? kPartiallyFilled : listed_status;
+}
+
+// A third of the walks start from OPEN and a third from a recorded cancel, so the deep rows (a fill during a
+// cancel, then the cancel's answer) are reached in the default number of cases. Whether a cancel is asked.
+bool start_walk(Oms& oms, OrderHandle handle, int start) {
+  if (start == 0) {
+    return false;
+  }
+  for (const OrderEvent e : {E::kRiskApprove, E::kSend, E::kBrokerAck}) {
+    RC_ASSERT(oms.apply(handle, e).has_value());
+  }
+  if (start == 1) {
+    return false;
+  }
+  RC_ASSERT(oms.apply(handle, E::kCancelRequest).has_value());
+  return true;
+}
+
+// Mostly a listed event, to walk deep; one in four anything at all. While a cancel is asked, one in four is
+// the fill that moves the order off CANCEL_PENDING (P1-b) or, once off it, a cancel's answer, so the rows
+// that hold only then are reached too.
+OrderEvent walk_event(OrderStatus status, bool cancel_asked, std::uint8_t pick, std::uint8_t arbitrary) {
+  if (cancel_asked && pick % 4 == 1) {
+    if (status == kCancelPending) {
+      return E::kPartialFill;
+    }
+    return arbitrary % 2 == 0 ? E::kCancelConfirm : E::kCancelReject;
+  }
+  const auto wanted = pick % 4 != 0 ? listed_event(status, arbitrary) : std::nullopt;
+  return wanted.value_or(static_cast<OrderEvent>(arbitrary % kOrderEventCount));
+}
+
+// Where a row that holds only while a cancel is asked takes the order, if it is one and the cancel is asked.
+std::optional<OrderStatus> asked_row(OrderStatus from, OrderEvent event, bool cancel_asked) {
+  const auto row = when_cancel_asked().find({from, event});
+  if (!cancel_asked || row == when_cancel_asked().end()) {
+    return std::nullopt;
+  }
+  return row->second;  // CANCELLED for a confirm; for a reject, the status it was in
+}
+
+// The oracle's flag after a recorded event: a request sets it, a refusal clears it.
+bool still_asked(bool asked, OrderEvent event) {
+  if (event == E::kCancelReject) {
+    return false;
+  }
+  return asked || event == E::kCancelRequest;
+}
+
+// D-56: the log says who cancelled.
+bool says_who_cancelled(OrderEvent event, const OrderEventRecord& e) {
+  if (event == E::kCancelConfirm) {
+    return e.reason_code.view() == kCancelRequested;
+  }
+  return event != E::kBrokerCancel || e.reason_code.view() == kBrokerCancelled;
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): one oracle, read top to bottom
 TEST(OmsProperty, OnlyListedTransitionsHappenAndEveryOneIsRecorded) {
   std::uint64_t refused_illegal = 0;
   std::uint64_t late_fills = 0;
+  std::uint64_t cancel_asked_rows = 0;
   const bool ok = rc::check(
       "random event sequences",
       [&](const std::vector<std::pair<std::uint8_t, std::uint8_t>>& raw, std::uint8_t qty_raw) {
@@ -439,11 +778,11 @@ TEST(OmsProperty, OnlyListedTransitionsHappenAndEveryOneIsRecorded) {
         std::uint64_t expected_illegal = 0;
         std::uint64_t expected_mismatches = 0;
         bool was_unknown = false;
+        // The oracle's own: set by a recorded request, cleared by a refusal.
+        bool cancel_asked = start_walk(oms, *handle, (qty_raw / 5) % 3);
         for (const auto& [pick, arbitrary] : raw) {
           const Order before = oms.order(*handle);
-          // Mostly a listed event, to walk deep; one in four anything at all.
-          const auto wanted = pick % 4 != 0 ? listed_event(before.status, arbitrary) : std::nullopt;
-          const OrderEvent event = wanted.value_or(static_cast<OrderEvent>(arbitrary % kOrderEventCount));
+          const OrderEvent event = walk_event(before.status, cancel_asked, pick, arbitrary);
           const std::size_t events_before = sink.events.size();
           const EventDetails details = valid_details(before, event);
           const auto result = oms.apply(*handle, event, details);
@@ -463,6 +802,12 @@ TEST(OmsProperty, OnlyListedTransitionsHappenAndEveryOneIsRecorded) {
             RC_ASSERT((sink.events.back().reason_code.view() == kReconMismatch) == mismatch);
             expected_mismatches += mismatch ? 1 : 0;
             late_fills += mismatch ? 1 : 0;
+          } else if (const auto asked_to = asked_row(before.status, event, cancel_asked);
+                     asked_to.has_value()) {
+            // ADR-029 amendment: the PRD's rows that hold while the order's cancel is asked.
+            ++cancel_asked_rows;
+            RC_ASSERT(result.has_value());
+            RC_ASSERT(after.status == *asked_to);
           } else if (const auto listing = listed().find({before.status, event}); listing == listed().end()) {
             // The oracle is the PRD's list, not the code under test.
             ++expected_illegal;
@@ -478,8 +823,10 @@ TEST(OmsProperty, OnlyListedTransitionsHappenAndEveryOneIsRecorded) {
             }
           }
           if (result.has_value()) {
+            cancel_asked = still_asked(cancel_asked, event);
             RC_ASSERT(sink.events.size() == events_before + 1);
             const OrderEventRecord& e = sink.events.back();
+            RC_ASSERT(says_who_cancelled(event, e));
             RC_ASSERT(e.from == before.status);
             RC_ASSERT(e.to == after.status);
             RC_ASSERT(e.seq == before.seq + 1);
@@ -494,6 +841,7 @@ TEST(OmsProperty, OnlyListedTransitionsHappenAndEveryOneIsRecorded) {
           RC_ASSERT(after.filled_qty >= before.filled_qty);
           RC_ASSERT(after.filled_qty <= after.details.qty);
           RC_ASSERT(after.status != kFilled || after.filled_qty == after.details.qty);
+          RC_ASSERT(is_terminal(after.status) || after.cancel_asked == cancel_asked);
           was_unknown = was_unknown || before.status == kUnknown;
           RC_ASSERT(!was_unknown || (after.status != kApproved && after.status != kSent));  // never re-sent
         }
@@ -503,6 +851,7 @@ TEST(OmsProperty, OnlyListedTransitionsHappenAndEveryOneIsRecorded) {
   EXPECT_TRUE(ok);
   EXPECT_GT(refused_illegal, 0U);
   EXPECT_GT(late_fills, 0U);
+  EXPECT_GT(cancel_asked_rows, 0U);
 }
 
 // The walks above are random, so this proves deterministically that the real Oms can reach every status.
@@ -646,10 +995,12 @@ TEST(Oms, AFillRacingACancelOrModifyIsAccepted) {
   ASSERT_TRUE(b.oms.apply(b.handle, E::kModifyRequest));
   EXPECT_EQ(b.oms.apply(b.handle, E::kPartialFill, {.fill_qty = 4, .fill_price = px}), kPartiallyFilled);
   ASSERT_TRUE(b.oms.apply(b.handle, E::kModifyRequest));
-  EXPECT_EQ(b.oms.apply(b.handle, E::kModifyReject), kOpen);
-  EXPECT_EQ(b.oms.order(b.handle).filled_qty, 4);  // kept, though the status says OPEN
+  // An order that has traded goes back to PARTIALLY_FILLED, never OPEN (ADR-029, amended again).
+  EXPECT_EQ(b.oms.apply(b.handle, E::kModifyReject), kPartiallyFilled);
+  EXPECT_EQ(b.oms.order(b.handle).filled_qty, 4);
   ASSERT_TRUE(b.oms.apply(b.handle, E::kCancelRequest));
-  EXPECT_EQ(b.oms.apply(b.handle, E::kCancelReject), kOpen);
+  // A refused cancel returns an order that has traded to PARTIALLY_FILLED, whatever it was asked from.
+  EXPECT_EQ(b.oms.apply(b.handle, E::kCancelReject), kPartiallyFilled);
 }
 
 TEST(Oms, BrokerInitiatedEndsKeepFilledQty) {
@@ -890,7 +1241,8 @@ TEST(Oms, ARestoredOrderContinuesItsSeqAndIsNeverSent) {
   EXPECT_EQ(w.oms.apply(*h2, E::kModifyRequest).error().code, ErrorCode::kIllegalTransition);
   ASSERT_TRUE(w.oms.confirm_reconciled(*h2));
   EXPECT_EQ(w.oms.apply(*h2, E::kModifyRequest), kModifyPending);
-  EXPECT_EQ(w.oms.apply(*h2, E::kModifyConfirm), kOpen);
+  // It has a fill, so the answer returns it to PARTIALLY_FILLED, not OPEN (ADR-029, amended again).
+  EXPECT_EQ(w.oms.apply(*h2, E::kModifyConfirm), kPartiallyFilled);
   EXPECT_EQ(w.oms.apply(*h2, E::kFill, {.fill_qty = 4, .fill_price = Price::from_units(10'000)}), kFilled);
   EXPECT_EQ(w.sink.events.back().seq, 7);
   EXPECT_EQ(w.oms.order(*h2).broker_order_id.view(), "B9");

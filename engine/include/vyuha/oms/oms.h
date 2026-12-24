@@ -180,6 +180,13 @@ struct Order {
   // A modify the broker hasn't answered yet. While one is out, details.qty is the higher of the old and new
   // qty, so a fill against either is counted and the order doesn't read FILLED with shares still live.
   bool modify_out{false};
+  // The broker has been asked to cancel this order (ADR-029 amendment, owner 2026-11-29), whether or not its
+  // CANCEL_REQUEST could be recorded: set by a recorded kCancelRequest and by Oms::note_cancel_asked, which
+  // the router calls whenever an adapter takes a cancel (a full order log never holds one back), and cleared
+  // by a recorded kCancelReject. While it is set the order is ending: the router accepts no modify, and the
+  // broker's cancel confirm is the requested cancel even if a fill has moved the order off CANCEL_PENDING.
+  // In memory only, with no event of its own: a restored CANCEL_PENDING order starts with it set.
+  bool cancel_asked{false};
   std::int32_t qty_before_modify{0};
   std::int32_t modify_qty{0};  // 0: unchanged
   std::optional<Price> modify_price{};
@@ -270,6 +277,32 @@ inline constexpr std::string_view kCancelledInQueue = "CANCELLED_IN_QUEUE";
 // Audited, with no alert, as CANCELLED_IN_QUEUE is.
 inline constexpr std::string_view kParentStopped = "PARENT_STOPPED";
 
+// Who ended an order CANCELLED, in order_event.reason_code (D-56): a cancel someone asked for (a trader, the
+// kill switch, the engine) confirmed by the broker, or the broker's or exchange's own cancel when the adapter
+// gives no reason of its own (an IOC remainder, an MIS square-off, an exchange cancel).
+inline constexpr std::string_view kCancelRequested = "CANCEL_REQUESTED";
+inline constexpr std::string_view kBrokerCancelled = "BROKER_CANCEL";
+// A broker's refusal of a cancel, when the adapter gives no reason of its own: the log then holds every
+// cancel request and its refusal, so Order::cancel_asked can be rebuilt from it on restart (M2.7).
+inline constexpr std::string_view kCancelRejected = "CANCEL_REJECTED";
+
+// Whether a broker's answer to a cancel (confirm or reject) is a transition for this order now: it is
+// CANCEL_PENDING, or its cancel was asked (Order::cancel_asked) and a fill or an unrecorded request left it
+// OPEN, PARTIALLY_FILLED or MODIFY_PENDING. An adapter's pump uses it to tell the requested cancel
+// (kCancelConfirm) from the broker's own (kBrokerCancel), and a live refusal from a stale one.
+[[nodiscard]] inline bool awaits_cancel_answer(const Order& order) noexcept {
+  const OrderStatus s = order.status;
+  return s == OrderStatus::kCancelPending ||
+         (order.cancel_asked && (s == OrderStatus::kOpen || s == OrderStatus::kPartiallyFilled ||
+                                 s == OrderStatus::kModifyPending));
+}
+
+// A modify the router never sent, ended by its own record (kModifyReject) so the order goes back to OPEN.
+inline constexpr std::string_view kModifyWithdrawn = "MODIFY_WITHDRAWN";  // a cancel went ahead of it
+inline constexpr std::string_view kModifyTooLate = "MODIFY_TOO_LATE";  // the order has nothing left to change
+inline constexpr std::string_view kModifyExpiredInQueue = "MODIFY_EXPIRED_IN_QUEUE";
+inline constexpr std::string_view kModifyExpiredAfterPause = "MODIFY_EXPIRED_AFTER_PAUSE";
+
 struct Intake {
   OrderHandle handle{0};
   bool existing{
@@ -341,6 +374,11 @@ class Oms {
   //
   // kModifyRequest, kModifyConfirm, kModifyReject: see Order::modify_out. An answer to a modify that arrives
   // after a fill moved the order on is applied, and the status stays unless the order is now complete.
+  //
+  // kCancelConfirm, kCancelReject: see Order::cancel_asked and awaits_cancel_answer. A cancel confirm is
+  // recorded with reason CANCEL_REQUESTED, a kBrokerCancel with no reason of its own with BROKER_CANCEL, and
+  // a kCancelReject with none with CANCEL_REJECTED. A modify's answer in MODIFY_PENDING returns the order to
+  // PARTIALLY_FILLED if it has fills, else OPEN (or FILLED if the fills now reach its qty).
   [[nodiscard]] std::expected<OrderStatus, Error> apply(OrderHandle handle, OrderEvent event,
                                                         const EventDetails& details = {}) noexcept;
 
@@ -356,6 +394,10 @@ class Oms {
   // Records that the adapter has the order. Only a full sink can refuse it: the order has gone, so the caller
   // retries this and never sends again.
   [[nodiscard]] std::expected<OrderStatus, Error> record_sent(OrderHandle handle) noexcept;
+  // The broker has been asked to cancel this order (Order::cancel_asked). In memory only, with no event: the
+  // router calls it when an adapter takes the cancel, before it tries to record the CANCEL_REQUEST, so a full
+  // order log can't make the OMS forget the cancel (ADR-029 amendment). Ignored for an order that has ended.
+  void note_cancel_asked(OrderHandle handle) noexcept;
   // Records a mismatch and alerts admins (RECON_MISMATCH), without changing the order.
   [[nodiscard]] std::expected<void, Error> raise_mismatch(OrderHandle handle) noexcept;
 
@@ -400,6 +442,10 @@ class Oms {
                                                                 const EventDetails& details) noexcept;
 
   [[nodiscard]] std::expected<OrderStatus, Error> illegal(const Order& order, OrderEvent event) noexcept;
+  [[nodiscard]] static OrderStatus after_cancel_reject(const Order& order) noexcept;
+  [[nodiscard]] static std::string_view reason_for(const Order& order, OrderEvent event, OrderStatus next,
+                                                   const EventDetails& details) noexcept;
+  [[nodiscard]] static std::optional<OrderStatus> status_after(const Order& order, OrderEvent event) noexcept;
   // `detail` must be static text: Error keeps a view of it.
   [[nodiscard]] std::unexpected<Error> refuse_in_outage(OutageRefusal kind, std::string_view detail) noexcept;
   [[nodiscard]] std::optional<OrderHandle> find_client(std::string_view client_order_id) const noexcept;

@@ -35,4 +35,15 @@ inline risk::ApprovedOrder approve(const oms::OrderDetails& details, const ICloc
   return std::move(decision.approved).value();  // throws on a live order: the test is wrong
 }
 
+// The same for a modify: an ApprovedModify from a real RiskGate with no rules. It still refuses what the gate
+// itself refuses before any rule (a modify that changes nothing, of an order that isn't working), which
+// throws.
+inline risk::ApprovedModify approve_modify(const oms::Order& order, const risk::ModifyRequest& request,
+                                           const IClock& clock) {
+  const risk::RiskGate gate = risk::RiskGate::create({}, clock).value();
+  risk::GateContext ctx;
+  risk::ModifyDecision decision = gate.evaluate_modify(ctx, order, request);
+  return std::move(decision.approved).value();
+}
+
 }  // namespace vyuha::testing

@@ -6,6 +6,7 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <utility>
 
@@ -22,6 +23,7 @@ using oms::Side;
 constexpr std::size_t kMaxOrders = 4'194'304;  // indexes are int32 and the pools are summed
 constexpr std::size_t kMaxEvents = 16'777'216;
 constexpr std::int32_t kMaxSlippageTicks = 10'000;
+constexpr std::uint32_t kMaxChunkLots = 100'000;
 constexpr std::size_t kMinEvents = 4;  // a send can need two (ack, then a fill or a cancel)
 
 [[nodiscard]] std::uint64_t fnv1a(std::string_view s) noexcept {
@@ -121,6 +123,9 @@ std::expected<SimBroker, Error> SimBroker::create(const risk::InstrumentTable& i
   }
   if (config.touch_fill_permille > 1000) {
     return bad("SimConfig.touch_fill_permille must be 0 to 1000");
+  }
+  if (config.partial_fill_lots < 1 || config.partial_fill_lots > kMaxChunkLots) {
+    return bad("SimConfig.partial_fill_lots must be 1 to 100000");
   }
   if (config.event_capacity < kMinEvents || config.event_capacity > kMaxEvents) {
     return bad("SimConfig.event_capacity must be 4 to 16777216");
@@ -314,16 +319,67 @@ void SimBroker::retire(std::int32_t working_idx, State to) noexcept {
   free_head_ = working_idx;
 }
 
+// Average price over the fills so far. Without partial fills the one fill is the average, exactly. An
+// overflow (not reachable with numeric(18,4) prices) leaves the latest price.
+void SimBroker::note_fill(Rec& r, std::int32_t qty, Price price) noexcept {
+  std::int64_t held = 0;
+  std::int64_t added = 0;
+  std::int64_t total = 0;
+  if (r.filled_qty == 0 || __builtin_mul_overflow(r.average.units(), std::int64_t{r.filled_qty}, &held) ||
+      __builtin_mul_overflow(price.units(), std::int64_t{qty}, &added) ||
+      __builtin_add_overflow(held, added, &total)) {
+    r.average = price;
+  } else {
+    // Rounded half up, so the average isn't biased low by up to a unit on every partial fill.
+    const std::int64_t den = std::int64_t{r.filled_qty} + qty;
+    r.average = Price::from_units((total / den) + (((total % den) * 2 >= den) ? 1 : 0));
+  }
+  r.filled_qty += qty;
+}
+
 void SimBroker::complete(std::int32_t idx, Price price) noexcept {
   Rec& r = recs_[static_cast<std::size_t>(idx)];
-  r.filled_qty = r.qty;
-  r.average = price;
+  const std::int32_t left = r.qty - r.filled_qty;
+  if (r.filled_qty == 0) {  // the common case: one fill is the average
+    r.average = price;
+    r.filled_qty = left;
+  } else {
+    note_fill(r, left, price);
+  }
   oms::FixedString<40> trade;
   const bool ok = numbered(trade, "SIMT-", ++trade_seq_);
   (void)ok;
-  emit(OrderEvent::kFill, r, r.qty, price, trade.view(), {});
+  emit(OrderEvent::kFill, r, left, price, trade.view(), {});
   ++stats_.fills;
   retire(idx, State::kFilled);
+}
+
+std::int32_t SimBroker::chunk_of(const Rec& r) const noexcept {
+  const risk::InstrumentRef* instrument = instruments_->find(r.instrument_id);
+  const std::int64_t lot = std::max<std::int64_t>(instrument != nullptr ? instrument->lot_size : 1, 1);
+  return static_cast<std::int32_t>(
+      std::min<std::int64_t>(lot * config_.partial_fill_lots, std::numeric_limits<std::int32_t>::max()));
+}
+
+bool SimBroker::fill(std::int32_t idx, Price price) noexcept {
+  Rec& r = recs_[static_cast<std::size_t>(idx)];
+  if (!config_.partial_fills) {
+    complete(idx, price);
+    return true;
+  }
+  const std::int32_t left = r.qty - r.filled_qty;
+  const std::int32_t chunk = chunk_of(r);
+  if (chunk >= left) {
+    complete(idx, price);
+    return true;
+  }
+  note_fill(r, chunk, price);
+  oms::FixedString<40> trade;
+  const bool ok = numbered(trade, "SIMT-", ++trade_seq_);
+  (void)ok;
+  emit(OrderEvent::kPartialFill, r, chunk, price, trade.view(), {});
+  ++stats_.partial_fills;
+  return false;
 }
 
 const md::Tick* SimBroker::usable_tick(std::int64_t instrument_id) const noexcept {
@@ -387,7 +443,8 @@ bool SimBroker::send(const risk::ApprovedOrder& approved, std::string_view tag) 
     ++stats_.refused_full;
     return false;
   }
-  if (events_free() < 2) {
+  // ack, then a fill or a cancel; with partial fills an IOC can also get a chunk before its remainder goes
+  if (events_free() < (config_.partial_fills ? 3U : 2U)) {
     ++stats_.queue_full;
     return false;
   }
@@ -435,8 +492,7 @@ bool SimBroker::send(const risk::ApprovedOrder& approved, std::string_view tag) 
   emit(OrderEvent::kBrokerAck, r, 0, {}, {}, {});
 
   if (const md::Tick* last = usable_tick(r.instrument_id); last != nullptr) {
-    if (const std::optional<Price> price = match(r, *last); price.has_value()) {
-      complete(idx, *price);
+    if (const std::optional<Price> price = match(r, *last); price.has_value() && fill(idx, *price)) {
       return true;
     }
   }
@@ -464,7 +520,7 @@ bool SimBroker::on_tick(const md::Tick& tick) noexcept {
       return false;
     }
     if (const std::optional<Price> price = match(r, tick); price.has_value()) {
-      complete(i, *price);
+      static_cast<void>(fill(i, *price));
     }
   }
   return true;
@@ -493,6 +549,79 @@ bool SimBroker::cancel(const oms::Order& order) noexcept {
     emit(OrderEvent::kCancelConfirm, r, 0, {}, {}, {});  // idempotent: it is cancelled, as asked
   } else {
     emit(OrderEvent::kCancelReject, r, 0, {}, {}, kReasonTooLate);  // it filled (or was rejected)
+  }
+  return true;
+}
+
+bool SimBroker::modify(const risk::ApprovedModify& approved) noexcept {
+  if (approved.spent()) {
+    ++stats_.refused_spent;
+    return false;
+  }
+  const oms::OrderDetails& o = approved.order();
+  if (!o.is_paper.paper()) {  // invariant 3
+    ++stats_.refused_live;
+    return false;
+  }
+  if (events_free() < 2) {  // the answer, then possibly a fill
+    ++stats_.queue_full;
+    return false;  // busy: try again
+  }
+  // An order this broker doesn't hold, or holds as another, is rejected, not refused: false means "busy" to
+  // the router, and would hold up every modify behind this one.
+  const std::int32_t idx = find_cid(o.client_order_id.view());
+  if (idx == kNone) {
+    ++stats_.modify_unknown;
+    ++stats_.modify_rejects;
+    oms::FixedString<64> client;
+    const bool ok = client.assign(o.client_order_id.view());
+    (void)ok;
+    SimEvent& e = events_[(ev_head_ + ev_count_) % events_.size()];
+    ++ev_count_;
+    e = SimEvent{};
+    e.kind = OrderEvent::kModifyReject;
+    e.client_order_id = client;
+    e.order_id = o.id;
+    e.reason_code = kReasonUnknownOrder;
+    return true;
+  }
+  Rec& r = recs_[static_cast<std::size_t>(idx)];
+  if (!approved.broker_order_id().empty() && !r.broker_order_id.empty() &&
+      approved.broker_order_id() != r.broker_order_id) {
+    ++stats_.modify_unknown;  // the OMS means another order
+    ++stats_.modify_rejects;
+    emit(OrderEvent::kModifyReject, r, 0, {}, {}, kReasonUnknownOrder);
+    return true;
+  }
+  const risk::ModifyRequest& q = approved.request();
+  const auto reject = [&](std::string_view why) {
+    emit(OrderEvent::kModifyReject, r, 0, {}, {}, why);
+    ++stats_.modify_rejects;
+    return true;
+  };
+  if (r.state != State::kWorking) {
+    return reject(kReasonTooLate);  // it filled, was cancelled or rejected
+  }
+  const auto bad_price = [](const std::optional<Price>& p) { return p.has_value() && p->units() <= 0; };
+  const bool prices_ok = r.type == OrderType::kLimit || r.type == OrderType::kSl;
+  const bool is_stop_order = is_stop(r.type);
+  if (q.qty < 0 || bad_price(q.price) || bad_price(q.trigger) || (q.price.has_value() && !prices_ok) ||
+      (q.trigger.has_value() && !is_stop_order)) {
+    return reject(kReasonInvalid);
+  }
+  const std::int32_t new_qty = q.qty != 0 ? q.qty : r.qty;
+  if (new_qty <= r.filled_qty) {
+    return reject(kReasonQtyBelowFilled);
+  }
+  r.qty = new_qty;
+  r.price = q.price.has_value() ? q.price : r.price;
+  r.trigger = q.trigger.has_value() ? q.trigger : r.trigger;
+  emit(OrderEvent::kModifyConfirm, r, 0, {}, {}, {});
+  ++stats_.modifies;
+  if (const md::Tick* last = usable_tick(r.instrument_id); last != nullptr) {
+    if (const std::optional<Price> price = match(r, *last); price.has_value()) {
+      static_cast<void>(fill(idx, *price));
+    }
   }
   return true;
 }
@@ -551,7 +680,15 @@ namespace {
 namespace {
 
 // What the pump does with one event, from the OMS's view of the order.
-enum class Act : std::uint8_t { kApply, kUnknown, kMismatch, kWait, kStaleReject, kStaleConfirm };
+enum class Act : std::uint8_t {
+  kApply,
+  kUnknown,
+  kMismatch,
+  kWait,
+  kStaleReject,
+  kStaleConfirm,
+  kStaleModify
+};
 
 struct Plan {
   Act act{Act::kApply};
@@ -566,20 +703,52 @@ struct Plan {
   if (order.status == OrderStatus::kApproved) {  // handed over, SENT not recorded yet: wait for it
     return {Act::kWait, e.kind};
   }
-  if (e.kind == OrderEvent::kCancelReject && order.status != OrderStatus::kCancelPending) {
-    return {Act::kStaleReject, e.kind};  // the fill or the cancel came first, or no cancel was recorded
+  if ((e.kind == OrderEvent::kModifyConfirm || e.kind == OrderEvent::kModifyReject) && !order.modify_out) {
+    return {Act::kStaleModify, e.kind};  // already settled (a withdrawn modify, a reconcile)
   }
-  if (e.kind == OrderEvent::kCancelConfirm) {
+  // Which cancel it is, the OMS decides (oms::awaits_cancel_answer, from Order::cancel_asked): the pump only
+  // passes it on. These few lines are the whole adapter-side mapping.
+  if (e.kind == OrderEvent::kCancelReject && !oms::awaits_cancel_answer(order)) {
+    return {Act::kStaleReject, e.kind};  // the fill or the cancel came first, or no cancel was asked
+  }
+  if (e.kind == OrderEvent::kCancelConfirm && !oms::awaits_cancel_answer(order)) {
     if (oms::is_terminal(order.status)) {
       return {Act::kStaleConfirm, e.kind};  // a repeated cancel of an order already cancelled
     }
     if (order.status == OrderStatus::kSent || order.status == OrderStatus::kOpen ||
-        order.status == OrderStatus::kPartiallyFilled) {
-      return {Act::kApply,
-              OrderEvent::kBrokerCancel};  // no CANCEL_REQUEST was recorded: the broker cancelled
+        order.status == OrderStatus::kPartiallyFilled || order.status == OrderStatus::kModifyPending) {
+      return {Act::kApply, OrderEvent::kBrokerCancel};  // nobody here asked: the broker's own cancel
     }
   }
   return {Act::kApply, e.kind};
+}
+
+}  // namespace
+
+namespace {
+
+// What an event the pump doesn't apply is counted as.
+void count_skipped(SimStats& stats, Act act) noexcept {
+  switch (act) {
+    case Act::kUnknown:
+      ++stats.unknown_orders;
+      break;
+    case Act::kMismatch:
+      ++stats.mismatched_orders;
+      break;
+    case Act::kStaleModify:
+      ++stats.stale_modify_answers;
+      break;
+    case Act::kStaleReject:
+      ++stats.stale_cancel_rejects;
+      break;
+    case Act::kStaleConfirm:
+      ++stats.stale_cancel_confirms;
+      break;
+    case Act::kApply:  // applied or retried by apply_events, never skipped: nothing to count here
+    case Act::kWait:
+      break;
+  }
 }
 
 }  // namespace
@@ -604,14 +773,8 @@ std::size_t apply_events(SimBroker& broker, oms::Oms& oms) noexcept {
       } else {
         ++broker.stats_.apply_errors;
       }
-    } else if (plan.act == Act::kUnknown) {
-      ++broker.stats_.unknown_orders;
-    } else if (plan.act == Act::kMismatch) {
-      ++broker.stats_.mismatched_orders;
-    } else if (plan.act == Act::kStaleReject) {
-      ++broker.stats_.stale_cancel_rejects;
     } else {
-      ++broker.stats_.stale_cancel_confirms;
+      count_skipped(broker.stats_, plan.act);
     }
     broker.discard_event();
   }

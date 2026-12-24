@@ -197,11 +197,13 @@ SENT → BrokerCancel → CANCELLED (terminal): an IOC cancelled before the ack
 PARTIALLY_FILLED | FILLED | CANCELLED | CANCEL_PENDING | MODIFY_PENDING → BrokerAck → no change: a late ack, recorded, no alert
 OPEN | PARTIALLY_FILLED | CANCEL_PENDING | MODIFY_PENDING → PartialFill → PARTIALLY_FILLED
 OPEN | PARTIALLY_FILLED | CANCEL_PENDING | MODIFY_PENDING → Fill(complete) → FILLED (terminal)
-OPEN | PARTIALLY_FILLED → CancelReq → CANCEL_PENDING → CANCELLED (terminal)
-CANCEL_PENDING → CancelRejected → OPEN
-OPEN | PARTIALLY_FILLED → ModifyReq → (risk check) → MODIFY_PENDING → ModifyConfirmed | ModifyRejected → OPEN, or FILLED (terminal) if fills already reach the resulting qty
-Any status after a fill moved the order on → late ModifyConfirmed | ModifyRejected → values applied, status stays unless now complete
-OPEN | PARTIALLY_FILLED → BrokerCancel (IOC remainder, MIS auto square-off, exchange cancel) → CANCELLED (terminal), filled_qty kept
+OPEN | PARTIALLY_FILLED | MODIFY_PENDING → CancelReq → CANCEL_PENDING → CancelConfirmed → CANCELLED (terminal), reason CANCEL_REQUESTED: the request is recorded as the cancel goes out, before any broker answer is applied, and a full order log never holds a cancel back; from MODIFY_PENDING the modify stays out (ADR-029)
+CANCEL_PENDING → CancelRejected → PARTIALLY_FILLED if it has fills, else OPEN, or MODIFY_PENDING if a modify is still unanswered; reason CANCEL_REJECTED unless the broker gives one
+CANCEL_PENDING with a modify out → ModifyConfirmed | ModifyRejected → values applied (or not), status stays CANCEL_PENDING (ADR-029)
+OPEN | PARTIALLY_FILLED | MODIFY_PENDING with its cancel asked (recorded or not: a fill moved it off CANCEL_PENDING, or the order log was full) → CancelConfirmed → CANCELLED (terminal), reason CANCEL_REQUESTED, filled_qty kept; → CancelRejected → status stays, and the cancel is no longer asked. Without a cancel asked both are illegal there (ADR-029 amendment)
+OPEN | PARTIALLY_FILLED → ModifyReq → (risk check) → MODIFY_PENDING → ModifyConfirmed | ModifyRejected → PARTIALLY_FILLED if it has fills, else OPEN, or FILLED (terminal) if fills already reach the resulting qty. No modify is accepted while the order's cancel is asked
+Any status after a fill moved the order on, or once it has ended → late ModifyConfirmed | ModifyRejected → values applied, status stays unless now complete
+OPEN | PARTIALLY_FILLED | MODIFY_PENDING → BrokerCancel (IOC remainder, MIS auto square-off, exchange cancel; nobody asked) → CANCELLED (terminal), reason BROKER_CANCEL unless the broker gives one, filled_qty kept; from MODIFY_PENDING the modify stays out, so its late answer is still applied (ADR-029 amendment)
 OPEN → PostAckReject (RMS) → BROKER_REJECTED (terminal)
 SENT → Timeout(5s, no ack) → UNKNOWN → Reconcile → OPEN | PARTIALLY_FILLED | FILLED | CANCELLED | BROKER_REJECTED
 ```
