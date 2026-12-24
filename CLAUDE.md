@@ -72,8 +72,48 @@ make staging-build  # staging/production images (deploy/staging, ADR-022; runboo
 - New dependencies must be listed in `docs/TECH_STACK.md` with a reason. Prefer what is already there.
 - If a spec is ambiguous, check `DECISIONS.md`. If it's still unclear, write `[DECISION NEEDED: …]` with a recommended default in `docs/DECISIONS.md` and ask the owner. Don't guess on anything touching money, risk, compliance or broker behaviour.
 - Broker API behaviour (limits, params, endpoints) changes often. Verify against current official docs before you implement an adapter, then record the doc URL + date in the adapter's README.
-- Use `.claude/agents/risk-reviewer` on any diff touching `engine/src/{risk,oms,broker}` or `gateway/internal/{auth,rbac}`.
+- Use `.claude/agents/risk-reviewer` on any diff touching `engine/src/{risk,oms,broker}` or `gateway/internal/{auth,rbac}` (full routing: Workflow below).
 - Don't gate CI on benchmarks: GitHub's shared runners are too noisy. Compare benchmark numbers only within one machine and session; the official absolute baseline comes from the staging VM (M1.12).
+
+## Workflow (owner, 2026-12-24)
+Agent definitions are in `.claude/agents/`.
+
+- **Planner.** The main session plans only: specs, decisions, TASKS and docs. It writes no production code.
+- **Writers (Sonnet).** `cpp-engine` for engine/, `quant-research` for quant/, `terminal-ui` for web/, and `implementer` for everything else (gateway/, intel/, db/, scripts).
+- **Helper (Haiku).** `helper` does mechanical jobs only: finding files, listing call sites, renames and moves.
+- **Review by Opus.** `code-reviewer` plus `risk-reviewer` review any diff touching:
+  - engine/;
+  - gateway auth, rbac, crypto, audit, enginec, or the order, risk, kill or broker handlers;
+  - quant pricing, risk, costs, backtest or the strategy host;
+  - intel MCP server, copilot or agents;
+  - db/migrations or proto/;
+  - anything touching money, prices, quantities, limits, secrets or order flow.
+
+  A mixed diff, or any doubt, gets Opus.
+- **Light review (Sonnet).** `light-reviewer` is only for diffs that touch nothing on the Opus list: UI panels and styling, docs, tests-only changes and tooling.
+- **Fix loop.**
+  - First block: the same writer fixes it, then a fresh reviewer checks it.
+  - Second block: `fixer` (Opus) fixes it, then a fresh Opus reviewer checks it.
+  - Third block: stop and ask the owner.
+  - No agent instance approves its own code: every review is a fresh instance.
+- **Merge.** Run `make up PROFILES="core md"`, then `make verify` (it sets `VYUHA_REQUIRE_DB=1`). Tick the task in TASKS, commit, push, open a PR and merge on green after review.
+- **Stop and ask the owner instead of merging** on:
+  - a new risk, compliance or money decision;
+  - anything touching the guardrail files (`.claude/hooks/`, `.claude/settings.json`);
+  - the live-trading path or a live broker adapter;
+  - a review that blocks more than twice.
+- **Standing rules:**
+  - one task at a time;
+  - lean downloads (invariant 12);
+  - never route around a hook;
+  - no scripted NSE/BSE fetches, subagents included;
+  - never read `.env` or `.env.*` by any tool; tests set their own variables.
+- **Reports.** After each task, report:
+  - which model did what;
+  - which reviewer was used and why;
+  - test and verify results;
+  - the PR link and its CI;
+  - any decision needed from the owner.
 
 ## Style
 - C++: see `engine/CLAUDE.md` (no exceptions on hot path, `std::expected`, no heap alloc per tick).
