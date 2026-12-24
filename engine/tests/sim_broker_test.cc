@@ -1771,9 +1771,6 @@ TEST(SimModify, AQtyAtOrBelowWhatHasFilledIsRefusedAndTheOrderKeepsWorking) {
   r.drain();
   r.tick(9995);  // 4 of 10
   ASSERT_EQ(kinds(r.drain()), (std::vector<OrderEvent>{E::kPartialFill}));
-  oms::Order o = working_order(1, s);
-  o.status = OrderStatus::kPartiallyFilled;
-  o.filled_qty = 4;
   for (const std::int32_t qty : {4, 3}) {
     // The gate refuses these; the SimBroker gets them only from a caller that went around the router, so the
     // approval is built from a lookalike with nothing filled.
