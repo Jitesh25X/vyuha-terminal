@@ -2041,7 +2041,7 @@ struct ModRig : Rig {
     sink.durable_count = sink.events.size();
     return h;
   }
-  risk::ApprovedModify approval(OrderHandle h, const ModifyRequest& request) const {
+  [[nodiscard]] risk::ApprovedModify approval(OrderHandle h, const ModifyRequest& request) const {
     return testing::approve_modify(oms.order(h), request, clock);
   }
   std::expected<void, Error> modify(OrderHandle h, const ModifyRequest& request) {
