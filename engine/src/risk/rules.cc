@@ -9,6 +9,7 @@
 
 #include "rule_support.h"
 #include "vyuha/oms/freeze_slicer.h"
+#include "vyuha/risk/scope_book.h"
 #include "vyuha/risk/wide.h"
 
 namespace vyuha::risk {
@@ -18,6 +19,9 @@ namespace {
 using oms::OrderDetails;
 using oms::OrderType;
 
+using detail::bracket_entry;
+using detail::bracket_market;
+using detail::data_missing;
 using detail::fresh_ltp;
 using detail::reject;
 using detail::warn;
@@ -207,6 +211,113 @@ Outcome freeze_size(const InstrumentRef& i, std::int32_t qty, bool sliced_parent
   return out;
 }
 
+Outcome percent_of_ltp(const GateContext& ctx, const OrderDetails& o, const InstrumentRef& i, Price value,
+                       Price ltp) noexcept;
+
+constexpr Outcome with_reason(Outcome out, RuleReason reason) noexcept {
+  out.reason = reason;
+  return out;
+}
+
+// D-58 (5): the bracket's prices, checked with the entry. Both on the tick grid; a stop-limit's limit at or
+// beyond its trigger in the direction the stop trades; a buy's stop below and target above the entry (a
+// sell's the other way); the stop's trigger inside the circuit band and the fat-finger percent of a fresh
+// LTP, as a stop order's is (R-TRIGGER-BAND). A target outside the circuit band can never fill: a warning,
+// since the stop still protects.
+Outcome bracket_band(const GateContext& ctx, const OrderDetails& o, const InstrumentRef& i,
+                     const GateFacts& f) noexcept;
+Outcome bracket_fill_side(const GateContext& ctx, const OrderDetails& o, const GateFacts& f) noexcept;
+
+Outcome bracket_shape(const GateContext& ctx, const OrderDetails& o, const InstrumentRef& i,
+                      const GateFacts& f) noexcept {
+  // A pure quantity cut keeps the bracket's prices, which were judged when the entry was placed: the market
+  // may since have moved through the stop or gone stale, and neither should block cutting the entry
+  // (D-60 (9)). The tick check is skipped too, since a tick-size change in the master would refuse an
+  // unchanged stop. The sliced check in order_shape still runs: it reads only the quantity.
+  if (f.pure_cut) {
+    return {};
+  }
+  const oms::Bracket& b = *o.bracket;  // NOLINT(bugprone-unchecked-optional-access): the caller checked
+  const bool buy = o.side == oms::Side::kBuy;
+  for (const std::optional<Price> p : {std::optional{b.stop_trigger}, b.stop_price, b.target_price}) {
+    if (p.has_value() && !on_grid(*p, i.tick_size)) {
+      return with_reason(reject(i.tick_size.units(), p->units()), RuleReason::kBracketTick);
+    }
+  }
+  // The stop trades the other way from the entry: a buy's stop sells, so its limit is at or below its
+  // trigger.
+  if (b.stop_price.has_value() && (buy ? *b.stop_price > b.stop_trigger : *b.stop_price < b.stop_trigger)) {
+    return with_reason(reject(b.stop_trigger.units(), b.stop_price->units()), RuleReason::kBracketSide);
+  }
+  const std::optional<Price> entry = bracket_entry(ctx, o, f.monotonic);
+  if (!entry.has_value()) {
+    return data_missing(DataSource::kMark);
+  }
+  if (buy ? b.stop_trigger >= *entry : b.stop_trigger <= *entry) {
+    return with_reason(reject(entry->units(), b.stop_trigger.units()), RuleReason::kBracketSide);
+  }
+  if (b.target_price.has_value() && (buy ? *b.target_price <= *entry : *b.target_price >= *entry)) {
+    return with_reason(reject(entry->units(), b.target_price->units()), RuleReason::kBracketSide);
+  }
+  if (const Outcome fill = bracket_fill_side(ctx, o, f); fill.verdict != Verdict::kPass) {
+    return fill;
+  }
+  return bracket_band(ctx, o, i, f);
+}
+
+// D-60 (6), (10): the stop beyond every price the entry can fill at, not just its price. An SL entry fills
+// from its trigger to its limit, an SL-M one from its trigger (its entry price, checked by the caller), and
+// neither before its trigger, so the market doesn't bound their fills. A LIMIT or MARKET entry fills at the
+// market, which may be well inside its limit, so the stop must clear the most conservative market price
+// there is (D-60 (11), bracket_market). With no fresh price the stop can't be judged, nor can the band
+// after it: refused bracket-band, as bracket_band refuses a missing LTP.
+Outcome bracket_fill_side(const GateContext& ctx, const OrderDetails& o, const GateFacts& f) noexcept {
+  const Price stop =
+      o.bracket->stop_trigger;  // NOLINT(bugprone-unchecked-optional-access): the caller checked
+  const bool buy = o.side == oms::Side::kBuy;
+  if (o.order_type == OrderType::kSl && o.trigger_price.has_value() &&
+      (buy ? stop >= *o.trigger_price : stop <= *o.trigger_price)) {
+    return with_reason(reject(o.trigger_price->units(), stop.units()), RuleReason::kBracketSide);
+  }
+  if (o.order_type == OrderType::kSl || o.order_type == OrderType::kSlM) {
+    return {};
+  }
+  const std::optional<Price> market = bracket_market(ctx, o, f.monotonic);
+  if (!market.has_value()) {
+    return with_reason(reject(), RuleReason::kBracketBand);
+  }
+  if (buy ? stop >= *market : stop <= *market) {
+    return with_reason(reject(market->units(), stop.units()), RuleReason::kBracketSide);
+  }
+  return {};
+}
+
+// The stop's trigger inside a known circuit band and the fat-finger percent of a fresh LTP; a warning for a
+// target outside the band.
+Outcome bracket_band(const GateContext& ctx, const OrderDetails& o, const InstrumentRef& i,
+                     const GateFacts& f) noexcept {
+  const oms::Bracket& b = *o.bracket;  // NOLINT(bugprone-unchecked-optional-access): the caller checked
+  const std::optional<Price> ltp = fresh_ltp(ctx, o.instrument_id, f.monotonic);
+  if (!ltp.has_value()) {
+    return with_reason(reject(), RuleReason::kBracketBand);  // no LTP or a stale one (D-22)
+  }
+  const bool has_band = i.lower_circuit.has_value() && i.upper_circuit.has_value();
+  if (has_band && (b.stop_trigger < *i.lower_circuit || b.stop_trigger > *i.upper_circuit)) {
+    const Price edge = b.stop_trigger < *i.lower_circuit ? *i.lower_circuit : *i.upper_circuit;
+    return with_reason(reject(edge.units(), b.stop_trigger.units()), RuleReason::kBracketBand);
+  }
+  const Outcome band = percent_of_ltp(ctx, o, i, b.stop_trigger, *ltp);
+  if (band.verdict != Verdict::kPass) {
+    return with_reason(band, RuleReason::kBracketBand);  // a soft limit's warning is kept as one
+  }
+  if (has_band && b.target_price.has_value() &&
+      (*b.target_price < *i.lower_circuit || *b.target_price > *i.upper_circuit)) {
+    const Price edge = *b.target_price < *i.lower_circuit ? *i.lower_circuit : *i.upper_circuit;
+    return with_reason(warn(edge.units(), b.target_price->units()), RuleReason::kBracketTargetBand);
+  }
+  return {};
+}
+
 Outcome order_shape(const GateContext& ctx, const OrderDetails& o, const GateFacts& f) noexcept {
   const InstrumentRef* i = f.instrument;
   if (i == nullptr || i->lot_size <= 0 || i->tick_size <= Price{}) {
@@ -214,6 +325,26 @@ Outcome order_shape(const GateContext& ctx, const OrderDetails& o, const GateFac
   }
   if (o.qty <= 0 || o.qty % i->lot_size != 0) {
     return reject(i->lot_size, o.qty);
+  }
+  // D-60 (7): brackets only on opening orders; a close's legs would trade the other way and open a
+  // position. Before any other bracket check, so it is the reason given. A modify's direction is the change's
+  // (D-59), so a cut reads as reducing; the entry was opening when the gate let its bracket through.
+  // A flip (long 10, sell 15) is opening as a whole order (D-38), so its bracket is accepted here (D-60
+  // (12)). Its legs must not cover the 10 that only close: phase 2's bracket manager sizes the legs on the
+  // opening part of the fills only (D-60 (13), GateDecision::flip_close_qty), which also covers a modified
+  // entry that has since become reducing.
+  if (o.bracket.has_value() && !f.opening && !f.modify) {
+    return with_reason(reject(), RuleReason::kBracketReducing);
+  }
+  // D-58 (4): a bracket on an order the slicer would split, or on a slice. The slicer's own test, so the two
+  // can't disagree; the leg quantities of a sliced entry are M3 backlog. A bracketed order opens, so it is
+  // never cut as a close.
+  if (o.bracket.has_value()) {
+    const std::int32_t cut = oms::FreezeSlicer::cut_size(i->segment != Segment::kEq, o.qty, i->lot_size,
+                                                         i->freeze_qty, /*reduces=*/false);
+    if (cut != 0 || o.slice.sliced() || o.slice_parent.has_value()) {
+      return with_reason(reject(cut, o.qty), RuleReason::kBracketSliced);
+    }
   }
   if (const Outcome frozen = freeze_size(*i, o.qty, f.sliced_parent, f.opening);
       frozen.verdict != Verdict::kPass) {
@@ -233,11 +364,21 @@ Outcome order_shape(const GateContext& ctx, const OrderDetails& o, const GateFac
   if (limit_short_of_trigger(o)) {
     return reject(o.trigger_price->units(), o.price->units());  // NOLINT(bugprone-unchecked-optional-access)
   }
+  Outcome base{};
   if (o.order_type == OrderType::kMarket) {
-    return judge(ctx.limits.resolve(LimitKey::kAllowMarketOrders, o, Tightest::kSmallest), 1,
+    base = judge(ctx.limits.resolve(LimitKey::kAllowMarketOrders, o, Tightest::kSmallest), 1,
                  [](std::int64_t allowed) noexcept { return allowed <= 0; });
+    if (base.verdict == Verdict::kReject) {
+      return base;
+    }
   }
-  return {};
+  if (!o.bracket.has_value()) {
+    return base;
+  }
+  const Outcome legs = bracket_shape(ctx, o, *i, f);
+  // One outcome per rule: a refusal wins, then the bracket's warning (the target can't fill), then the
+  // market-order one.
+  return legs.verdict != Verdict::kPass ? legs : base;
 }
 
 // ---- rules 10 and 11: price and size ----
@@ -491,19 +632,73 @@ std::uint8_t GateSendLimits::ops_venue(std::int64_t instrument_id) const noexcep
 
 namespace detail {
 
-// The LTP if there is one and it arrived within kLtpMaxAge. The book is the core thread's, as the gate is, so
-// a tick can't be newer than the gate's reading: one that looks it, or has no stamp, is refused.
-std::optional<Price> fresh_ltp(const GateContext& ctx, std::int64_t instrument_id, Nanos monotonic) noexcept {
+namespace {
+
+// The tick if there is one and it arrived within kLtpMaxAge, after the last pause. The book is the core
+// thread's, as the gate is, so a tick can't be newer than the gate's reading: one that looks it, or has no
+// stamp, is refused. Its LTP and its quote are as fresh as each other.
+const md::Tick* fresh_tick(const GateContext& ctx, std::int64_t instrument_id, Nanos monotonic) noexcept {
   if (ctx.book == nullptr || instrument_id <= 0) {
-    return std::nullopt;
+    return nullptr;
   }
   const md::Tick* tick = ctx.book->find(static_cast<md::InstrumentId>(instrument_id));
-  if (tick == nullptr || tick->ltp <= Price{} || tick->recv_mono <= 0 || !ctx.fresh(tick->recv_mono)) {
-    return std::nullopt;
+  if (tick == nullptr || tick->recv_mono <= 0 || !ctx.fresh(tick->recv_mono)) {
+    return nullptr;
   }
   const Nanos age =
       monotonic - tick->recv_mono;  // the engine's own receive stamp, never exchange time (D-26)
-  return age <= kLtpMaxAge && age >= 0 ? std::optional{tick->ltp} : std::nullopt;
+  return age <= kLtpMaxAge && age >= 0 ? tick : nullptr;
+}
+
+}  // namespace
+
+std::optional<Price> fresh_ltp(const GateContext& ctx, std::int64_t instrument_id, Nanos monotonic) noexcept {
+  const md::Tick* tick = fresh_tick(ctx, instrument_id, monotonic);
+  return tick != nullptr && tick->ltp > Price{} ? std::optional{tick->ltp} : std::nullopt;
+}
+
+std::optional<Price> bracket_market(const GateContext& ctx, const OrderDetails& o, Nanos monotonic) noexcept {
+  const md::Tick* tick = fresh_tick(ctx, o.instrument_id, monotonic);
+  if (tick == nullptr) {
+    return std::nullopt;
+  }
+  // D-60 (11): for a buy the lowest of the bid, the LTP and, with no bid, the ask; for a sell the highest of
+  // the ask, the LTP and, with no ask, the bid. A price of 0 or less is absent.
+  const bool buy = o.side == oms::Side::kBuy;
+  const Price near = buy ? tick->bid : tick->ask;
+  const Price far = buy ? tick->ask : tick->bid;
+  std::optional<Price> out;
+  for (const Price p : {near, tick->ltp, near > Price{} ? Price{} : far}) {
+    if (p > Price{} && (!out.has_value() || (buy ? p < *out : p > *out))) {
+      out = p;
+    }
+  }
+  return out;
+}
+
+std::optional<Price> bracket_entry(const GateContext& ctx, const OrderDetails& o, Nanos monotonic) noexcept {
+  switch (o.order_type) {
+    case OrderType::kLimit:
+    case OrderType::kSl:
+      return o.price;
+    case OrderType::kSlM:
+      return o.trigger_price;
+    case OrderType::kMarket:
+      break;
+  }
+  if (const md::Tick* tick = fresh_tick(ctx, o.instrument_id, monotonic); tick != nullptr) {
+    const Price opposite = o.side == oms::Side::kBuy ? tick->ask : tick->bid;
+    if (opposite > Price{}) {
+      return opposite;
+    }
+  }
+  if (ctx.scopes == nullptr) {
+    return std::nullopt;
+  }
+  return ctx.scopes->usable_mark(o.instrument_id, {.monotonic = monotonic,
+                                                   .stale_before = ctx.stale_before,
+                                                   .near_age = kMarkMaxAge,
+                                                   .other_age = kMarkMaxAge});
 }
 
 }  // namespace detail

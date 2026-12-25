@@ -151,6 +151,36 @@ class ScopeBook {
   // then the underlying, then the held ones. One pass over the held list; nothing allocates.
   [[nodiscard]] std::optional<StaleMark> stale_mark(std::int64_t own, std::int64_t underlying,
                                                     const MarkWindow& window) const noexcept;
+  // The instrument's mark when it is usable by the same test as stale_mark's, at `window.near_age`; nothing
+  // otherwise. A MARKET bracket entry is priced from it when there is no fresh quote (D-58 (6)).
+  [[nodiscard]] std::optional<Price> usable_mark(std::int64_t instrument_id,
+                                                 const MarkWindow& window) const noexcept;
+
+  // OCO bracket pairs in the working totals (D-43, D-58 (10)). The stop and the target each carry the entry's
+  // filled quantity but only one can fill, so a pair counts once in its side's working quantity, as the
+  // larger of its two legs. Without this a bracket on a whole position would read as a working exit twice its
+  // size, i.e. a flip, and be judged opening. The legs must NOT also be added with add_working: the pair is
+  // their whole contribution. `pair` is any id unique per pair (the entry's id, which both legs carry as
+  // parent_id). Each call changes the working total by the change in the larger leg, at every scope of `who`.
+  // NO CALLER YET: M2.6 wires these from the OMS (fills, cancels, modifies of the legs). Core thread only;
+  // nothing allocates after construction. false when the pair is unknown (or already there, for add), a qty
+  // is negative, the table is full or the working update fails (an instrument the master can't describe):
+  // the last two mark the book unhealthy and leave the pair as it was. A failed working update may have
+  // changed some scopes' totals and not others. On an unhealthy book the calls change nothing and return
+  // false, and every order is refused until the book is rebuilt; a rebuild must clear the pairs as well as
+  // the totals.
+  enum class OcoLeg : std::uint8_t { kStop, kTarget };
+  static constexpr std::size_t kMaxOcoPairs = 1'024;
+  bool add_oco_pair(const oms::Uuid& pair, const Attribution& who, std::int64_t instrument_id, oms::Side side,
+                    std::int64_t stop_qty, std::int64_t target_qty) noexcept;
+  // A leg's working quantity is now `qty`: after a modify of it, or a partial fill (its remaining quantity).
+  // The pair then counts as the new larger leg. Both legs at 0 takes the pair off.
+  bool set_oco_leg(const oms::Uuid& pair, OcoLeg leg, std::int64_t qty) noexcept;
+  // A leg filled completely or was cancelled (or rejected, or expired): the pair comes off together, both
+  // legs.
+  bool remove_oco_pair(const oms::Uuid& pair) noexcept;
+  // What the pair counts for now (its larger leg), or nothing if it isn't registered.
+  [[nodiscard]] std::optional<std::int64_t> oco_working(const oms::Uuid& pair) const noexcept;
 
   [[nodiscard]] const Position* position(LimitScope kind, const oms::Uuid& scope,
                                          std::int64_t instrument_id) const noexcept;
@@ -199,6 +229,19 @@ class ScopeBook {
     std::int32_t held_slot{-1};      // its place in held_ while some scope holds it
     std::int32_t held_positions{0};  // how many scopes hold a non-zero net of it
   };
+  struct OcoPair {
+    oms::Uuid id{};
+    Attribution who{};
+    std::int64_t instrument_id{0};
+    oms::Side side{oms::Side::kSell};
+    std::int64_t stop{0};
+    std::int64_t target{0};
+    bool used{false};
+    [[nodiscard]] std::int64_t counted() const noexcept { return stop > target ? stop : target; }
+  };
+  [[nodiscard]] std::int32_t find_oco(const oms::Uuid& pair) const noexcept;
+  bool count_oco(const OcoPair& p, std::int64_t delta) noexcept;
+
   struct UnderlyingAgg {
     LimitScope kind{LimitScope::kDesk};
     oms::Uuid scope{};
@@ -246,6 +289,7 @@ class ScopeBook {
   std::vector<std::int32_t> held_;  // the instruments with a non-zero position somewhere, as insts_ slots
   std::size_t held_count_{0};
   detail::SlotIndex inst_index_;
+  std::vector<OcoPair> oco_;  // kMaxOcoPairs, found by a scan: these change on leg events, not per check
 };
 
 // NOLINTEND(readability-redundant-member-init)

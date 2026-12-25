@@ -80,6 +80,24 @@ std::string_view reason_text(const RuleResult& result) noexcept {
       return kFreezeUnknownReason;
     case RuleReason::kFreezeExceeded:
       return kFreezeExceededReason;
+    case RuleReason::kBracketSliced:
+      return kBracketSlicedReason;
+    case RuleReason::kBracketReducing:
+      return kBracketReducingReason;
+    case RuleReason::kBracketSide:
+      return kBracketSideReason;
+    case RuleReason::kBracketTick:
+      return kBracketTickReason;
+    case RuleReason::kBracketBand:
+      return kBracketBandReason;
+    case RuleReason::kBracketTargetBand:
+      return kBracketTargetBandReason;
+    case RuleReason::kRewardRisk:
+      return kRewardRiskReason;
+    case RuleReason::kNoBracket:
+      return kNoBracketReason;
+    case RuleReason::kNoTarget:
+      return kNoTargetReason;
     case RuleReason::kRule:
       break;
   }
@@ -191,7 +209,9 @@ GateFacts RiskGate::run_chain(GateContext& ctx, const oms::OrderDetails& order, 
       .opening = way.opening,
       .instrument = ctx.instruments != nullptr ? ctx.instruments->find(order.instrument_id) : nullptr,
       .account = std::as_const(ctx).accounts.find(order.account_id),
-      .sliced_parent = mode.parent_check};
+      .sliced_parent = mode.parent_check,
+      .modify = mode.modify,
+      .pure_cut = mode.pure_cut};
 
   if (order.is_paper.live() && !complete()) {
     out.rejection = RuleResult{.code = RuleCode::kLiveDisabled, .verdict = Verdict::kReject};

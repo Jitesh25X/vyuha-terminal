@@ -6,6 +6,7 @@ include(GoogleTest)
 add_executable(vyuha_tests
   bar_builder_test.cc
   last_value_test.cc
+  bracket_gate_test.cc
   modify_gate_test.cc
   core_loop_test.cc
   clock_test.cc
@@ -31,7 +32,7 @@ add_executable(vyuha_tests
   version_test.cc
 )
 # RapidCheck's headers use std::aligned_storage, deprecated in C++23.
-set_source_files_properties(order_state_test.cc modify_gate_test.cc risk_gate_test.cc risk_rules_test.cc risk_properties_test.cc sim_broker_test.cc slice_runner_test.cc PROPERTIES COMPILE_OPTIONS -Wno-deprecated-declarations)
+set_source_files_properties(order_state_test.cc bracket_gate_test.cc modify_gate_test.cc risk_gate_test.cc risk_rules_test.cc risk_properties_test.cc sim_broker_test.cc slice_runner_test.cc PROPERTIES COMPILE_OPTIONS -Wno-deprecated-declarations)
 target_link_libraries(vyuha_tests PRIVATE vyuha::core vyuha::oms vyuha::risk vyuha::sim vyuha::slicer rapidcheck vyuha::kite vyuha::upstox vyuha::session vyuha::bus cnats::nats_static Boost::beast vyuha_warnings Threads::Threads GTest::gtest_main)
 # Discovery runs the fresh binary to list tests; macOS can take >5 s (the default) to first-launch
 # a newly linked binary on a busy machine.

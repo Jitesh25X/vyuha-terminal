@@ -116,6 +116,7 @@ struct ScopeDesk : Desk {
     limit(LimitKey::kMaxDrawdownFromPeak, rupees(75'000).units());
     limit(LimitKey::kMaxShortOptionLots, 1'000 * kFromScale);
     limit(LimitKey::kMarginBufferPct, 10 * kFromScale);
+    limit(LimitKey::kMinRewardRisk, 0);  // off, the desk default migration 000011 seeds (D-33)
     margin_cache = std::make_unique<MarginCache>();
     discipline_table = std::make_unique<DisciplineTable>();
     ctx.margin = margin_cache.get();

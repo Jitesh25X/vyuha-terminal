@@ -190,20 +190,21 @@ std::expected<std::int32_t, Error> SliceRunner::child_size(const OrderDetails& p
       (instrument->segment != risk::Segment::kFut && instrument->segment != risk::Segment::kOpt)) {
     return 0;
   }
-  // At most one lot is never a parent, whatever the master data says: a trader can always exit a lot at a
-  // time (D-54). The gate lets it through.
-  if (parent.qty <= instrument->lot_size) {
-    return 0;
-  }
+  // FreezeSlicer::cut_size is the one test, which R-ORDER-SHAPE also uses for brackets (D-58 (4)). At most
+  // one lot is never a parent, whatever the master data says: a trader can always exit a lot at a time
+  // (D-54). With no usable freeze quantity a pure close is cut into one-lot children (D-55).
   const std::int32_t largest = FreezeSlicer::largest_child(instrument->freeze_qty, instrument->lot_size);
-  if (largest != 0) {
-    return parent.qty <= largest ? 0 : largest;
+  // cut_size reads `reduces` only when there is no largest child, so the position lookup is skipped
+  // otherwise.
+  const bool reduces = largest == 0 && risk::RiskGate::reduces(*ctx_, parent);
+  const std::int32_t cut =
+      FreezeSlicer::cut_size(true, parent.qty, instrument->lot_size, instrument->freeze_qty, reduces);
+  if (cut != 0) {
+    closing = largest == 0;
+    return cut;
   }
-  // No usable freeze quantity, so it can only go a lot at a time (D-51, D-54). A pure close is cut into
-  // one-lot children (D-55).
-  if (instrument->lot_size > 0 && risk::RiskGate::reduces(*ctx_, parent)) {
-    closing = true;
-    return instrument->lot_size;
+  if (parent.qty <= instrument->lot_size || largest != 0) {
+    return 0;  // goes whole: the gate lets one lot through, and anything up to the largest child
   }
   if (instrument->freeze_qty <= 0) {
     // D-51: more than one lot with no freeze quantity is the gate's to refuse (R-FREEZE-UNKNOWN).

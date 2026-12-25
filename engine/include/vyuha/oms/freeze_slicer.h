@@ -47,6 +47,24 @@ class FreezeSlicer final {
     return freeze_qty <= 0 || lot_size <= 0 ? 0 : ((freeze_qty - 1) / lot_size) * lot_size;
   }
 
+  // Whether an order is cut, and into children of what size: 0 when it goes as one order. The one test for
+  // it, used by SliceRunner to slice and by R-ORDER-SHAPE to refuse a bracket on an order that would be
+  // sliced (D-58 (4)). Only F&O (`fo`) is cut (D-51, D-52), and an order of one lot or less never is (D-54).
+  // With a usable freeze quantity a qty above largest_child is cut to it. With none (no value, or no whole
+  // lot below it) an order that only reduces (`reduces`) goes as one-lot children (D-55); an opening one
+  // isn't cut, and the gate or SliceRunner refuses it.
+  [[nodiscard]] static constexpr std::int32_t cut_size(bool fo, std::int32_t qty, std::int32_t lot_size,
+                                                       std::int32_t freeze_qty, bool reduces) noexcept {
+    if (!fo || lot_size <= 0 || qty <= lot_size) {
+      return 0;
+    }
+    const std::int32_t largest = largest_child(freeze_qty, lot_size);
+    if (largest != 0) {
+      return qty <= largest ? 0 : largest;
+    }
+    return reduces ? lot_size : 0;
+  }
+
   // How many children a quantity needs. 0 for inputs that aren't positive.
   [[nodiscard]] static constexpr std::size_t child_count(std::int32_t qty,
                                                          std::int32_t max_child_qty) noexcept {

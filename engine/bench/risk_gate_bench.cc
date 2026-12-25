@@ -203,6 +203,7 @@ void prepare_scope_book(BenchDesk& desk, vyuha::risk::ScopeBook& book) {
   limit(LimitKey::kMaxDrawdownFromPeak, 1'000'000'000'000'000);
   limit(LimitKey::kMaxShortOptionLots, 1'000'000 * kScale);
   limit(LimitKey::kMarginBufferPct, 10 * kScale);
+  limit(LimitKey::kMinRewardRisk, 0);  // off, the desk default (D-33)
 }
 
 // The tables rules 21 and 22 read, loaded and fresh.
@@ -525,10 +526,68 @@ void BM_RiskRuleStop(benchmark::State& state, RuleCode code, vyuha::oms::OrderTy
   }
 }
 BENCHMARK_CAPTURE(BM_RiskRuleStop, fat_finger_stop_market, RuleCode::kFatFinger, vyuha::oms::OrderType::kSlM);
+
+// M2.5c2: an entry with a bracket (stop-limit leg and target), on a banded instrument. R-ORDER-SHAPE checks
+// the legs' grid, sides, the stop's band and the target's band (D-58 (5)) and the freeze test (D-58 (4));
+// R-DISCIPLINE with min_reward_risk on works out the ratio (D-33). A MARKET entry takes its price from the
+// quote (D-58 (6)). Called directly, so the rule's own cost is what is timed.
+void BM_BracketRule(benchmark::State& state, RuleCode code, vyuha::oms::OrderType type) {
+  using vyuha::Price;
+  BenchDesk desk;
+  vyuha::risk::ScopeBook book(desk.instruments);
+  prepare_scope_book(desk, book);
+  LateData late;
+  late.attach(desk);
+  desk.ctx->limits.counts.at(static_cast<std::size_t>(vyuha::risk::LimitKey::kMinRewardRisk)) = 0;
+  static_cast<void>(desk.ctx->limits.add(vyuha::risk::LimitKey::kMinRewardRisk, {.value = 15'000}));  // 1.5
+  vyuha::risk::InstrumentRef banded = *desk.instruments.find(42);
+  banded.lower_circuit = Price::from_units(900'000);
+  banded.upper_circuit = Price::from_units(1'100'000);
+  static_cast<void>(desk.instruments.put(42, banded));
+  vyuha::md::Tick tick;
+  tick.instrument_id = 42;
+  tick.ltp = Price::from_units(1'000'000);
+  tick.bid = Price::from_units(999'500);
+  tick.ask = Price::from_units(1'000'500);
+  tick.recv_ts = BenchDesk::kNow;
+  tick.recv_mono = BenchDesk::kNow;
+  static_cast<void>(desk.book.update(tick));
+  const vyuha::risk::Rule* found = nullptr;
+  for (const Rule& r : vyuha::risk::all_rules()) {
+    if (r.code == code) {
+      found = &r;
+    }
+  }
+  vyuha::oms::OrderDetails order = desk.order();
+  order.order_type = type;
+  if (type == vyuha::oms::OrderType::kMarket) {
+    order.price.reset();
+  }
+  order.bracket = vyuha::oms::Bracket{.stop_trigger = Price::from_units(980'000),
+                                      .stop_price = Price::from_units(979'500),
+                                      .target_price = Price::from_units(1'040'000)};
+  const vyuha::risk::GateFacts facts{.now = BenchDesk::kNow,
+                                     .monotonic = BenchDesk::kNow,
+                                     .opening = true,
+                                     .instrument = desk.instruments.find(order.instrument_id),
+                                     .account = std::as_const(*desk.ctx).accounts.find(order.account_id)};
+  for (auto _ : state) {
+    auto outcome = found->eval(*desk.ctx, order, facts);
+    if (outcome.verdict != vyuha::risk::Verdict::kPass) {
+      state.SkipWithError("the bracket was refused, so this isn't timing every check");
+      break;
+    }
+    benchmark::DoNotOptimize(outcome);
+  }
+}
+BENCHMARK_CAPTURE(BM_BracketRule, order_shape_limit, RuleCode::kOrderShape, vyuha::oms::OrderType::kLimit);
+BENCHMARK_CAPTURE(BM_BracketRule, order_shape_market, RuleCode::kOrderShape, vyuha::oms::OrderType::kMarket);
+BENCHMARK_CAPTURE(BM_BracketRule, discipline_limit, RuleCode::kDiscipline, vyuha::oms::OrderType::kLimit);
+BENCHMARK_CAPTURE(BM_BracketRule, discipline_market, RuleCode::kDiscipline, vyuha::oms::OrderType::kMarket);
 BENCHMARK_CAPTURE(BM_RiskRuleStop, order_shape_stop_limit, RuleCode::kOrderShape, vyuha::oms::OrderType::kSl);
 
 // All 22 real rules, approving every order.
-void BM_RiskGateRealRulesPercentiles(benchmark::State& state, bool full_duplicate_table) {
+void BM_RiskGateRealRulesPercentiles(benchmark::State& state, bool full_duplicate_table, bool bracket) {
   BenchDesk desk;
   vyuha::risk::ScopeBook book(desk.instruments);
   prepare_scope_book(desk, book);
@@ -536,7 +595,13 @@ void BM_RiskGateRealRulesPercentiles(benchmark::State& state, bool full_duplicat
   late.attach(desk);
   const std::span<const Rule> rules = vyuha::risk::all_rules();
   const auto gate = vyuha::risk::RiskGate::create(rules, desk.clock).value();
-  const vyuha::oms::OrderDetails order = desk.order();
+  vyuha::oms::OrderDetails order = desk.order();
+  if (bracket) {  // M2.5c2: the bracket checks in rules 9 and 22, with the ratio on (1.5)
+    desk.ctx->limits.counts.at(static_cast<std::size_t>(vyuha::risk::LimitKey::kMinRewardRisk)) = 0;
+    static_cast<void>(desk.ctx->limits.add(vyuha::risk::LimitKey::kMinRewardRisk, {.value = 15'000}));
+    order.bracket = vyuha::oms::Bracket{.stop_trigger = vyuha::Price::from_units(980'000),
+                                        .target_price = vyuha::Price::from_units(1'040'000)};
+  }
   std::vector<std::int64_t> samples;
   samples.reserve(static_cast<std::size_t>(state.max_iterations));
   for (auto _ : state) {
@@ -560,9 +625,10 @@ void BM_RiskGateRealRulesPercentiles(benchmark::State& state, bool full_duplicat
     record_percentiles(state, samples);
   }
 }
-BENCHMARK_CAPTURE(BM_RiskGateRealRulesPercentiles, empty_duplicate_table, false)->Iterations(200'000);
+BENCHMARK_CAPTURE(BM_RiskGateRealRulesPercentiles, empty_duplicate_table, false, false)->Iterations(200'000);
+BENCHMARK_CAPTURE(BM_RiskGateRealRulesPercentiles, bracketed, false, true)->Iterations(200'000);
 // The worst the chain can do: R-DUP scans a nearly full table, then evicts from it and adds to it.
-BENCHMARK_CAPTURE(BM_RiskGateRealRulesPercentiles, full_duplicate_table, true)->Iterations(20'000);
+BENCHMARK_CAPTURE(BM_RiskGateRealRulesPercentiles, full_duplicate_table, true, false)->Iterations(20'000);
 
 // A modify (M2.5c1, D-59) through all 22 real rules: the worst case, a qty increase together with a price
 // change on an order that adds to the position, so rules 14-22 run on the whole post-modify order. Compare

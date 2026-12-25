@@ -2,9 +2,11 @@
 
 #include "vyuha/risk/scope_book.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <utility>
 
 #include <gtest/gtest.h>
 
@@ -577,6 +579,203 @@ TEST(ScopeBook, ManyScopesAndInstrumentsDontCollide) {
     EXPECT_EQ(b.at(LimitScope::kAccount, id_of(a))->net_qty, a);
   }
   EXPECT_EQ(b.at(LimitScope::kDesk, Uuid{})->net_qty, 99 * 100 / 2);
+}
+
+// ---- OCO bracket pairs in the working totals (D-43, D-58 (10)); M2.6 wires them from the OMS ----
+
+constexpr Uuid kPair = id_of(40);
+constexpr Uuid kOtherPair = id_of(41);
+
+// The working sell quantity on the equity at every scope the pair counts at.
+void expect_working_sell(const Book& b, std::int64_t qty) {
+  for (const auto& [kind, id] :
+       {std::pair{LimitScope::kDesk, Uuid{}}, std::pair{LimitScope::kAccount, kAccount},
+        std::pair{LimitScope::kTrader, kTrader}, std::pair{LimitScope::kStrategy, kStrategy}}) {
+    const Position* p = b.at(kind, id);
+    ASSERT_NE(p, nullptr);
+    EXPECT_EQ(p->working_sell, qty);
+    EXPECT_EQ(p->working_buy, 0);
+  }
+}
+
+TEST(ScopeBookOco, APairCountsOnceAsItsLargerLeg) {
+  Book b;
+  ASSERT_TRUE(b.book.add_oco_pair(kPair, Book::all(), kEquity, Side::kSell, 10, 10));
+  expect_working_sell(b, 10);  // not 20: only one leg can fill
+  EXPECT_EQ(b.book.oco_working(kPair), 10);
+  ASSERT_TRUE(b.book.add_oco_pair(kOtherPair, Book::all(), kEquity, Side::kSell, 4, 7));
+  expect_working_sell(b, 17);
+  EXPECT_EQ(b.book.oco_working(kOtherPair), 7);
+  EXPECT_TRUE(b.book.healthy());
+}
+
+TEST(ScopeBookOco, APairAddsToOrdinaryWorkingOrders) {
+  Book b;
+  ASSERT_TRUE(b.book.add_working(Book::all(), kEquity, Side::kSell, 5));
+  ASSERT_TRUE(b.book.add_oco_pair(kPair, Book::all(), kEquity, Side::kSell, 10, 10));
+  expect_working_sell(b, 15);
+  ASSERT_TRUE(b.book.remove_oco_pair(kPair));
+  expect_working_sell(b, 5);
+}
+
+TEST(ScopeBookOco, AFillOrCancelOfEitherLegTakesThePairOffTogether) {
+  for (const bool stop_leg : {true, false}) {
+    Book b;
+    ASSERT_TRUE(b.book.add_oco_pair(kPair, Book::all(), kEquity, Side::kSell, 10, 10));
+    // A partial fill of one leg: its remainder is set, and the other still counts the pair at 10.
+    ASSERT_TRUE(
+        b.book.set_oco_leg(kPair, stop_leg ? ScopeBook::OcoLeg::kStop : ScopeBook::OcoLeg::kTarget, 6));
+    expect_working_sell(b, 10);
+    // The other leg shrinks to match (D-58 (3)): the pair is now 6.
+    ASSERT_TRUE(
+        b.book.set_oco_leg(kPair, stop_leg ? ScopeBook::OcoLeg::kTarget : ScopeBook::OcoLeg::kStop, 6));
+    expect_working_sell(b, 6);
+    // The leg fills completely, or is cancelled: both come off.
+    ASSERT_TRUE(b.book.remove_oco_pair(kPair));
+    expect_working_sell(b, 0);
+    EXPECT_FALSE(b.book.oco_working(kPair).has_value());
+    EXPECT_TRUE(b.book.healthy());
+  }
+}
+
+TEST(ScopeBookOco, AModifyMovesTheLargerLeg) {
+  Book b;
+  ASSERT_TRUE(b.book.add_oco_pair(kPair, Book::all(), kEquity, Side::kSell, 10, 6));
+  expect_working_sell(b, 10);
+  ASSERT_TRUE(b.book.set_oco_leg(kPair, ScopeBook::OcoLeg::kTarget, 12));  // the target grows past the stop
+  expect_working_sell(b, 12);
+  ASSERT_TRUE(b.book.set_oco_leg(kPair, ScopeBook::OcoLeg::kStop, 4));  // the smaller leg moves: no change
+  expect_working_sell(b, 12);
+  ASSERT_TRUE(b.book.set_oco_leg(kPair, ScopeBook::OcoLeg::kTarget, 3));  // now the stop is the larger
+  expect_working_sell(b, 4);
+  EXPECT_EQ(b.book.oco_working(kPair), 4);
+  // Both legs at nothing takes the pair off.
+  ASSERT_TRUE(b.book.set_oco_leg(kPair, ScopeBook::OcoLeg::kStop, 0));
+  expect_working_sell(b, 3);
+  ASSERT_TRUE(b.book.set_oco_leg(kPair, ScopeBook::OcoLeg::kTarget, 0));
+  expect_working_sell(b, 0);
+  EXPECT_FALSE(b.book.oco_working(kPair).has_value());
+}
+
+TEST(ScopeBookOco, ABuyPairCountsOnTheBuySide) {
+  Book b;
+  ASSERT_TRUE(b.book.add_oco_pair(kPair, Book::all(), kEquity, Side::kBuy, 8, 5));
+  EXPECT_EQ(b.at(LimitScope::kAccount, kAccount)->working_buy, 8);
+  EXPECT_EQ(b.at(LimitScope::kAccount, kAccount)->working_sell, 0);
+}
+
+TEST(ScopeBookOco, AnOptionPairCountsItsShortLotsOnce) {
+  Book b;
+  ASSERT_TRUE(b.book.add_oco_pair(kPair, Book::all(), kOption, Side::kSell, 130, 130));
+  EXPECT_EQ(b.book.agg(LimitScope::kAccount, kAccount)->working_short_lots, 2 * kLimitScale);
+  ASSERT_TRUE(b.book.remove_oco_pair(kPair));
+  EXPECT_EQ(b.book.agg(LimitScope::kAccount, kAccount)->working_short_lots, 0);
+}
+
+TEST(ScopeBookOco, MisuseIsRefusedAndChangesNothing) {
+  Book b;
+  ASSERT_TRUE(b.book.add_oco_pair(kPair, Book::all(), kEquity, Side::kSell, 10, 10));
+  EXPECT_FALSE(b.book.add_oco_pair(kPair, Book::all(), kEquity, Side::kSell, 3, 3));  // already there
+  EXPECT_FALSE(b.book.set_oco_leg(kOtherPair, ScopeBook::OcoLeg::kStop, 3));          // unknown
+  EXPECT_FALSE(b.book.remove_oco_pair(kOtherPair));
+  EXPECT_FALSE(b.book.set_oco_leg(kPair, ScopeBook::OcoLeg::kStop, -1));  // negative
+  EXPECT_FALSE(b.book.add_oco_pair(kOtherPair, Book::all(), kEquity, Side::kSell, -1, 5));
+  EXPECT_FALSE(b.book.add_oco_pair(kOtherPair, Book::all(), kEquity, Side::kSell, 0, 0));  // nothing working
+  expect_working_sell(b, 10);
+  EXPECT_TRUE(b.book.healthy());
+}
+
+// The legs exist at the broker whether or not the book can count them, so a pair that can't be counted leaves
+// the working totals short: the book is then unhealthy and refuses everything.
+TEST(ScopeBookOco, APairOnAnInstrumentTheBookCantCountMarksItUnhealthy) {
+  Book b;
+  EXPECT_FALSE(b.book.add_oco_pair(kOtherPair, Book::all(), 999, Side::kSell, 1, 1));
+  EXPECT_FALSE(b.book.oco_working(kOtherPair).has_value());
+  EXPECT_FALSE(b.book.healthy());
+}
+
+// An instrument whose master row lost its lot size after the pair was counted (bad data on a reload): the
+// update can't be applied, so the leg keeps its old quantity, the totals stay as they were, and the book is
+// unhealthy.
+TEST(ScopeBookOco, AFailedUpdateLeavesThePairAndTheTotalsAsTheyWere) {
+  for (const bool remove : {false, true}) {
+    Book b;
+    ASSERT_TRUE(b.book.add_oco_pair(kPair, Book::all(), kOption, Side::kSell, 130, 65));
+    InstrumentRef broken = *b.instruments.find(kOption);
+    broken.lot_size = 0;
+    ASSERT_TRUE(b.instruments.put(kOption, broken));
+    if (remove) {
+      EXPECT_FALSE(b.book.remove_oco_pair(kPair));
+    } else {
+      EXPECT_FALSE(b.book.set_oco_leg(kPair, ScopeBook::OcoLeg::kStop, 260));
+    }
+    EXPECT_EQ(b.book.oco_working(kPair), 130);
+    EXPECT_EQ(b.at(LimitScope::kAccount, kAccount, kOption)->working_sell, 130);
+    EXPECT_FALSE(b.book.healthy());
+  }
+}
+
+// Once the book is unhealthy (everything is refused until it is rebuilt) the pair calls change nothing.
+TEST(ScopeBookOco, AnUnhealthyBookTakesNoPairChanges) {
+  Book b;
+  ASSERT_TRUE(b.book.add_oco_pair(kPair, Book::all(), kEquity, Side::kSell, 10, 6));
+  InstrumentRef broken = *b.instruments.find(kOption2);
+  broken.lot_size = 0;
+  ASSERT_TRUE(b.instruments.put(kOption2, broken));
+  EXPECT_FALSE(b.book.add_working(Book::all(), kOption2, Side::kBuy, 65));
+  ASSERT_FALSE(b.book.healthy());
+  EXPECT_FALSE(b.book.add_oco_pair(kOtherPair, Book::all(), kEquity, Side::kSell, 3, 3));
+  EXPECT_FALSE(b.book.set_oco_leg(kPair, ScopeBook::OcoLeg::kStop, 20));
+  EXPECT_FALSE(b.book.remove_oco_pair(kPair));
+  EXPECT_FALSE(b.book.oco_working(kOtherPair).has_value());
+  EXPECT_EQ(b.book.oco_working(kPair), 10);
+  expect_working_sell(b, 10);
+}
+
+TEST(ScopeBookOco, AFullPairTableMarksTheBookUnhealthy) {
+  Book b;
+  for (std::size_t i = 0; i < ScopeBook::kMaxOcoPairs; ++i) {
+    Uuid id;
+    id.bytes.at(0) = static_cast<std::uint8_t>(i & 0xffU);
+    id.bytes.at(1) = static_cast<std::uint8_t>(i >> 8U);
+    id.bytes.at(15) = 0xee;
+    ASSERT_TRUE(b.book.add_oco_pair(id, Book::all(), kEquity, Side::kSell, 1, 1));
+  }
+  EXPECT_FALSE(b.book.add_oco_pair(kPair, Book::all(), kEquity, Side::kSell, 1, 1));
+  EXPECT_FALSE(b.book.healthy());  // the working total would be short, so refuse everything
+}
+
+TEST(ScopeBookOco, ARemovedPairsSlotIsUsedAgain) {
+  Book b;
+  for (std::size_t round = 0; round < ScopeBook::kMaxOcoPairs + 5; ++round) {
+    ASSERT_TRUE(b.book.add_oco_pair(kPair, Book::all(), kEquity, Side::kSell, 2, 1));
+    ASSERT_TRUE(b.book.remove_oco_pair(kPair));
+  }
+  expect_working_sell(b, 0);
+  EXPECT_TRUE(b.book.healthy());
+}
+
+// ---- the mark a MARKET bracket entry is priced from (D-58 (6)) ----
+
+TEST(ScopeBook, AUsableMarkIsFreshAfterAnyPauseAndNotFromTheFuture) {
+  Book b;
+  const Nanos now = 100 * kNanosPerSecond;
+  ASSERT_TRUE(b.book.set_mark(kEquity, rupees(101), now));
+  const ScopeBook::MarkWindow window{.monotonic = now + kNanosPerSecond, .near_age = 3 * kNanosPerSecond};
+  EXPECT_EQ(b.book.usable_mark(kEquity, window), rupees(101));
+  EXPECT_FALSE(b.book.usable_mark(kFuture, window).has_value());  // no mark
+  ScopeBook::MarkWindow edge = window;
+  edge.monotonic = now + (3 * kNanosPerSecond);  // exactly the age allowed: still usable
+  EXPECT_EQ(b.book.usable_mark(kEquity, edge), rupees(101));
+  ScopeBook::MarkWindow old = window;
+  old.monotonic = now + (3 * kNanosPerSecond) + 1;
+  EXPECT_FALSE(b.book.usable_mark(kEquity, old).has_value());
+  ScopeBook::MarkWindow paused = window;
+  paused.stale_before = now;
+  EXPECT_FALSE(b.book.usable_mark(kEquity, paused).has_value());
+  ScopeBook::MarkWindow early = window;
+  early.monotonic = now - 1;
+  EXPECT_FALSE(b.book.usable_mark(kEquity, early).has_value());
 }
 
 }  // namespace

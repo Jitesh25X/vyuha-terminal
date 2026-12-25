@@ -86,12 +86,15 @@ constexpr std::size_t kTradeSlotsPerOrder = 16;
   const auto fits = [](const std::optional<Price>& p) {
     return !p.has_value() || (p->units() > -kMaxNumericUnits && p->units() < kMaxNumericUnits);
   };
+  const bool bracket_fits =
+      !d.bracket.has_value() ||
+      (fits(d.bracket->stop_trigger) && fits(d.bracket->stop_price) && fits(d.bracket->target_price));
   const bool protection_fits =
       !d.market_protection_millipct.has_value() ||
       (*d.market_protection_millipct >= 0 && *d.market_protection_millipct < kMaxMillipct);
   return d.qty > 0 && !d.client_order_id.empty() && (!needs_price || d.price.has_value()) &&
          (!needs_trigger || d.trigger_price.has_value()) && fits(d.price) && fits(d.trigger_price) &&
-         protection_fits;
+         bracket_fits && protection_fits;
 }
 
 }  // namespace
@@ -103,7 +106,7 @@ bool same_request(const OrderDetails& a, const OrderDetails& b) noexcept {
          a.order_type == b.order_type && a.product == b.product && a.validity == b.validity &&
          a.price == b.price && a.trigger_price == b.trigger_price &&
          a.market_protection_millipct == b.market_protection_millipct && a.tag.view() == b.tag.view() &&
-         a.is_paper == b.is_paper && a.slice_parent == b.slice_parent;
+         a.is_paper == b.is_paper && a.slice_parent == b.slice_parent && a.bracket == b.bracket;
 }
 
 std::string_view to_string(OrderStatus s) noexcept {

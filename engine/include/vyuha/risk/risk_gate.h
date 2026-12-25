@@ -74,6 +74,19 @@ enum class RuleReason : std::uint8_t {
   kUncover,
   kFreezeUnknown,   // R-ORDER-SHAPE: an F&O contract with no freeze quantity, and more than one lot (D-51)
   kFreezeExceeded,  // R-ORDER-SHAPE: an F&O order above the largest size its freeze quantity allows (D-54)
+  // Brackets (D-58 (4), (5)), all R-ORDER-SHAPE.
+  kBracketSliced,    // a bracket on an order the freeze slicer would split
+  kBracketReducing,  // a bracket on an order that doesn't open (D-60 (7))
+  // A stop or target on the wrong side of the entry, a stop limit beyond its trigger, or a stop not beyond
+  // the market or an SL entry's trigger (D-60 (6)).
+  kBracketSide,
+  kBracketTick,        // a bracket price off the tick grid, or not above 0
+  kBracketBand,        // the stop's trigger outside the circuit band or the fat-finger percent of the LTP
+  kBracketTargetBand,  // a warning: the target is outside the circuit band, so it can't fill
+  // R-DISCIPLINE's reward:risk (D-33, D-58 (6)).
+  kRewardRisk,  // (target - entry) / (entry - stop) below min_reward_risk
+  kNoBracket,   // a warning: min_reward_risk is set and the opening order has no bracket
+  kNoTarget,    // a warning: min_reward_risk is set and the bracket has no target
 };
 
 // What a rule needed and didn't have (D-27). The refusal's reason names it: R-DATA-MISSING:positions.
@@ -105,10 +118,19 @@ inline constexpr std::string_view kTriggerSideReason = "R-TRIGGER-SIDE";
 inline constexpr std::string_view kTriggerBandReason = "R-TRIGGER-BAND";
 inline constexpr std::string_view kFreezeUnknownReason = "R-FREEZE-UNKNOWN";
 inline constexpr std::string_view kFreezeExceededReason = "R-FREEZE-EXCEEDED";
+inline constexpr std::string_view kBracketSlicedReason = "R-ORDER-SHAPE:bracket-sliced";
+inline constexpr std::string_view kBracketReducingReason = "R-ORDER-SHAPE:bracket-reducing";
+inline constexpr std::string_view kBracketSideReason = "R-ORDER-SHAPE:bracket-side";
+inline constexpr std::string_view kBracketTickReason = "R-ORDER-SHAPE:bracket-tick";
+inline constexpr std::string_view kBracketBandReason = "R-ORDER-SHAPE:bracket-band";
+inline constexpr std::string_view kBracketTargetBandReason = "R-ORDER-SHAPE:bracket-target-band";
+inline constexpr std::string_view kRewardRiskReason = "R-DISCIPLINE:reward-risk";
+inline constexpr std::string_view kNoBracketReason = "R-DISCIPLINE:no-bracket";
+inline constexpr std::string_view kNoTargetReason = "R-DISCIPLINE:no-target";
 
-// The order's reason code when it is refused. It's the rule's code, except for a rejection with a reason of
-// its own: R-DUP's full table, which needs an alert, R-FAT-FINGER's stop triggers, and the others in
-// RuleReason.
+// The order's reason code when it is refused, or a warning's. It's the rule's code, except for a result with
+// a reason of its own: R-DUP's full table, which needs an alert, R-FAT-FINGER's stop triggers, and the others
+// in RuleReason.
 [[nodiscard]] std::string_view reason_text(const RuleResult& result) noexcept;
 
 // Worked out once per evaluation. instrument and account are null when the context doesn't know them.
@@ -122,6 +144,13 @@ struct GateFacts {
   // (D-54) when a whole lot fits below the freeze value, and neither it nor R-FREEZE-UNKNOWN when it only
   // reduces (D-55). Never set by evaluate.
   bool sliced_parent{false};
+  // RiskGate::evaluate_modify. A modify's direction is that of the change (D-59), so a pure cut is reducing:
+  // R-ORDER-SHAPE doesn't refuse a bracketed entry's modify as bracket-reducing, since whether the order may
+  // carry a bracket was settled when it was placed (D-60 (7)).
+  bool modify{false};
+  // A modify that only cuts the quantity, with no price or trigger in the request (the R-KILL exemption's
+  // test): the bracket's prices were judged when the entry was placed, so they aren't again (D-60 (9)).
+  bool pure_cut{false};
 };
 
 // A rule: a plain function, called through a fixed table with no virtual dispatch. It must be noexcept, must

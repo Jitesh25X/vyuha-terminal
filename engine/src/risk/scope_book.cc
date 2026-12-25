@@ -84,7 +84,8 @@ ScopeBook::ScopeBook(const InstrumentTable& instruments, std::size_t max_positio
       underlying_index_(max_positions),
       insts_(kMaxInstruments),
       held_(kMaxInstruments),
-      inst_index_(kMaxInstruments) {}
+      inst_index_(kMaxInstruments),
+      oco_(kMaxOcoPairs) {}
 
 std::int32_t ScopeBook::find_position(LimitScope kind, const Uuid& scope,
                                       std::int64_t instrument_id) const noexcept {
@@ -497,6 +498,105 @@ std::optional<ScopeBook::StaleMark> ScopeBook::stale_mark(std::int64_t own, std:
     }
   }
   return std::nullopt;
+}
+
+std::optional<Price> ScopeBook::usable_mark(std::int64_t instrument_id,
+                                            const MarkWindow& window) const noexcept {
+  const std::int32_t slot = find_inst(instrument_id);
+  if (slot < 0) {
+    return std::nullopt;
+  }
+  const InstState& state = insts_[static_cast<std::size_t>(slot)];
+  return mark_usable(state.has_mark, state.mark_as_of, window, window.near_age) ? std::optional{state.mark}
+                                                                                : std::nullopt;
+}
+
+// ---- OCO pairs (D-43, D-58 (10)) ----
+
+std::int32_t ScopeBook::find_oco(const Uuid& pair) const noexcept {
+  for (std::size_t i = 0; i < oco_.size(); ++i) {
+    if (oco_[i].used && oco_[i].id == pair) {
+      return static_cast<std::int32_t>(i);
+    }
+  }
+  return -1;
+}
+
+// Every pair call changes the working totals by the change in the pair's larger leg, through add_working.
+// On an unhealthy book (everything refused until it is rebuilt) they change nothing, and when add_working
+// fails, including for an instrument the master no longer describes, the pair is left as it was and the book
+// is marked unhealthy: the legs are at the broker whether or not they could be counted. add_working goes
+// scope by scope, so after a failure some scopes' totals may hold the change and others not, and the pairs
+// need not match them. Every order is refused until the book is rebuilt, and the rebuild must clear the
+// pairs as well as the totals.
+bool ScopeBook::count_oco(const OcoPair& p, std::int64_t delta) noexcept {
+  if (delta == 0) {
+    return true;
+  }
+  if (!add_working(p.who, p.instrument_id, p.side, delta)) {
+    healthy_ = false;
+    return false;
+  }
+  return true;
+}
+
+bool ScopeBook::add_oco_pair(const Uuid& pair, const Attribution& who, std::int64_t instrument_id, Side side,
+                             std::int64_t stop_qty, std::int64_t target_qty) noexcept {
+  if (!healthy_ || stop_qty < 0 || target_qty < 0 || (stop_qty == 0 && target_qty == 0) ||
+      find_oco(pair) >= 0) {
+    return false;
+  }
+  const auto free = std::ranges::find(oco_, false, &OcoPair::used);
+  if (free == oco_.end()) {
+    healthy_ = false;  // the pair can't be counted, so the working totals would be short
+    return false;
+  }
+  const OcoPair added{.id = pair,
+                      .who = who,
+                      .instrument_id = instrument_id,
+                      .side = side,
+                      .stop = stop_qty,
+                      .target = target_qty,
+                      .used = true};
+  if (!count_oco(added, added.counted())) {
+    return false;
+  }
+  *free = added;
+  return true;
+}
+
+bool ScopeBook::set_oco_leg(const Uuid& pair, OcoLeg leg, std::int64_t qty) noexcept {
+  const std::int32_t slot = healthy_ ? find_oco(pair) : -1;
+  if (slot < 0 || qty < 0) {
+    return false;
+  }
+  OcoPair& p = at(oco_, slot);
+  OcoPair next = p;
+  (leg == OcoLeg::kStop ? next.stop : next.target) = qty;
+  if (!count_oco(p, next.counted() - p.counted())) {
+    return false;  // the leg keeps its old quantity; the totals may be partly updated
+  }
+  next.used = next.stop != 0 || next.target != 0;
+  p = next;
+  return true;
+}
+
+bool ScopeBook::remove_oco_pair(const Uuid& pair) noexcept {
+  const std::int32_t slot = healthy_ ? find_oco(pair) : -1;
+  if (slot < 0) {
+    return false;
+  }
+  OcoPair& p = at(oco_, slot);
+  if (!count_oco(p, -p.counted())) {
+    return false;
+  }
+  p.used = false;
+  return true;
+}
+
+std::optional<std::int64_t> ScopeBook::oco_working(const Uuid& pair) const noexcept {
+  const std::int32_t slot = find_oco(pair);
+  return slot < 0 ? std::nullopt : std::optional{oco_[static_cast<std::size_t>(slot)].counted()};
 }
 
 const Position* ScopeBook::position(LimitScope kind, const Uuid& scope,
