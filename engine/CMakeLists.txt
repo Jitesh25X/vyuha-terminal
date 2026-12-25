@@ -15,7 +15,10 @@ set(VYUHA_SANITIZER "" CACHE STRING "Sanitizers to enable, e.g. address,undefine
 
 # Strict warnings for our own targets only (never for vcpkg dependencies).
 add_library(vyuha_warnings INTERFACE)
-target_compile_options(vyuha_warnings INTERFACE -Wall -Wextra -Wpedantic -Werror)
+# -Wimplicit-fallthrough is in GCC's -Wextra but not Clang's. Other GCC-only errors have no Clang flag:
+# `make lint-engine-linux` builds with GCC.
+target_compile_options(vyuha_warnings INTERFACE -Wall -Wextra -Wpedantic -Werror
+                       $<$<CXX_COMPILER_ID:Clang,AppleClang>:-Wimplicit-fallthrough>)
 
 if(VYUHA_SANITIZER)
   add_compile_options(-fsanitize=${VYUHA_SANITIZER} -fno-omit-frame-pointer -fno-sanitize-recover=all)

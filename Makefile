@@ -38,7 +38,7 @@ endef
 
 CLEAN_DIRS := engine/build gateway/bin web/dist web/test-results web/playwright-report
 
-.PHONY: clean-space bootstrap up down engine-deps web-gen proto-fresh staging-build dev-secrets dev-gateway migrate migrate-check migrate-ch migrate-neo4j proto proto-lint proto-breaking gen test test-engine lint-engine lint-gateway lint-quant lint-intel lint-web test-gateway test-quant test-intel test-web test-scripts bench fuzz fuzz-kite fuzz-upstox e2e lint verify invariants
+.PHONY: clean-space bootstrap up down engine-deps web-gen proto-fresh staging-build dev-secrets dev-gateway migrate migrate-check migrate-ch migrate-neo4j proto proto-lint proto-breaking gen test test-engine lint-engine lint-engine-linux lint-gateway lint-quant lint-intel lint-web test-gateway test-quant test-intel test-web test-scripts bench fuzz fuzz-kite fuzz-upstox e2e lint verify invariants
 
 # Installs ONE component, just-in-time: make bootstrap C=cpp   (core|proto|cpp|go|py|web)
 # Add CHECK=1 to only report what is present / would be installed.
@@ -206,7 +206,32 @@ lint: proto-lint lint-engine lint-gateway lint-quant lint-intel lint-web
 
 # clang-tidy reads build/debug/compile_commands.json; configure debug if it's missing (e.g. after clean-space).
 lint-engine:
-	$(call maybe,engine/CMakeLists.txt,cd engine && { test -f build/debug/compile_commands.json || cmake --preset debug $(ENGINE_CMAKE_ARGS) >/dev/null; } && clang-format --dry-run --Werror $$(git ls-files --cached --others --exclude-standard '*.cc' '*.h') && run-clang-tidy -p build/debug -quiet $(TIDY_EXTRA) '/engine/(src|tests|bench|bindings|fuzz)/')
+	$(call maybe,engine/CMakeLists.txt,cd engine && { test -f build/debug/compile_commands.json || cmake --preset debug $(ENGINE_CMAKE_ARGS) >/dev/null; } && clang-format --dry-run --Werror $$(git ls-files --cached --others --exclude-standard '*.cc' '*.h') && run-clang-tidy -p build/debug -quiet $(if $(TIDY_JOBS),-j $(TIDY_JOBS)) $(TIDY_EXTRA) '/engine/(src|tests|bench|bindings|fuzz)/')
+
+# OPTIONAL: not part of `make lint`, `make verify` or CI. The same lint as CI's engine job (GCC 14 build, libstdc++, clang-tidy 18), in a pinned Ubuntu 24.04 image.
+# macOS lint misses some of it. The image holds only the toolchain; the sources are mounted read-only, one path
+# at a time: never mount the repo root, which holds .env. The Linux build dir and vcpkg packages are named
+# volumes over engine/build and engine/vcpkg_installed, so the host's are untouched. First run builds every
+# vcpkg port (about an hour on an 8-core, 8 GB Mac); `make clean-space` removes the image and the volumes.
+# Runs natively: on Apple Silicon that is arm64, where `char` is unsigned, so CI (x64) has the last word on
+# char-signedness warnings. LINT_JOBS bounds compile and clang-tidy jobs to fit Docker's memory.
+LINT_IMAGE := vyuha/engine-lint
+LINT_TRIPLET := $(if $(filter arm64 aarch64,$(shell uname -m)),arm64,x64)-linux-release
+LINT_JOBS ?= 3
+LINT_VOLUMES := vyuha-lint-build vyuha-lint-vcpkg-installed vyuha-lint-vcpkg-cache
+
+lint-engine-linux:
+	docker build -f deploy/lint/engine-lint.Dockerfile -t $(LINT_IMAGE) .
+	mkdir -p engine/build engine/vcpkg_installed
+	docker run --rm \
+	  -v "$(CURDIR)/engine:/work/engine:ro" -v "$(CURDIR)/proto:/work/proto:ro" \
+	  -v "$(CURDIR)/Makefile:/work/Makefile:ro" -v "$(CURDIR)/.gitignore:/work/.gitignore:ro" \
+	  -v "$(CURDIR)/.git:/work/.git:ro" \
+	  -v vyuha-lint-build:/work/engine/build -v vyuha-lint-vcpkg-installed:/work/engine/vcpkg_installed \
+	  -v vyuha-lint-vcpkg-cache:/root/.cache/vcpkg \
+	  -e ENGINE_CMAKE_ARGS="-DVCPKG_TARGET_TRIPLET=$(LINT_TRIPLET) -DVCPKG_HOST_TRIPLET=$(LINT_TRIPLET)" \
+	  -e VCPKG_MAX_CONCURRENCY=$(LINT_JOBS) -e CMAKE_BUILD_PARALLEL_LEVEL=$(LINT_JOBS) \
+	  $(LINT_IMAGE) bash -euo pipefail -c 'make engine-deps && (cd engine && cmake --build --preset debug) && make lint-engine TIDY_JOBS=$(LINT_JOBS)'
 
 lint-gateway:
 	$(call maybe,gateway/go.mod,cd gateway && test -z "$$(gofmt -l $$(git ls-files --cached --others --exclude-standard '*.go'))" || { gofmt -l $$(git ls-files --cached --others --exclude-standard '*.go'); echo "✖ gofmt"; exit 1; }; \
@@ -230,7 +255,11 @@ clean-space:
 	if command -v pnpm >/dev/null; then pnpm store prune || echo "· warning: pnpm store prune failed"; fi
 	if command -v go >/dev/null; then go clean -cache -testcache || echo "· warning: go clean failed"; fi
 	if [ -n "$${VCPKG_ROOT:-}" ]; then rm -rf "$$VCPKG_ROOT/buildtrees" "$$VCPKG_ROOT/downloads" "$$VCPKG_ROOT/packages"; fi
-	if command -v docker >/dev/null; then docker image prune -f && docker builder prune -f; fi
+	# Docker: the lint-engine-linux image and volumes, then dangling images and build cache. Skipped when the daemon is down.
+	if ! command -v docker >/dev/null || ! docker info >/dev/null 2>&1; then echo "· Docker not running: skipped the Docker cleanup"; else \
+	  if docker image inspect $(LINT_IMAGE) >/dev/null 2>&1; then docker image rm $(LINT_IMAGE) || echo "· warning: could not remove $(LINT_IMAGE)"; fi; \
+	  for v in $(LINT_VOLUMES); do if docker volume inspect $$v >/dev/null 2>&1; then docker volume rm $$v || echo "· warning: could not remove volume $$v"; fi; done; \
+	  docker image prune -f && docker builder prune -f || echo "· warning: docker prune failed"; fi
 	@echo "After:"; du -sh . 2>/dev/null || true
 	@for d in engine gateway quant intel web data; do [ -d $$d ] && du -sh $$d; done; true
 
