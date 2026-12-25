@@ -268,8 +268,12 @@ check_shell_clang_tidy() {
     log "no clang-tidy on your shell PATH: use make targets, or add $BIN_DIR to PATH"
     return
   fi
-  major="$("$active" --version 2>/dev/null | sed -n 's/.*LLVM version \([0-9][0-9]*\).*/\1/p')"
-  if [ "$major" != "$LLVM_MAJOR" ]; then
+  # Warn-only, like the Node check: a clang-tidy that fails to run (stale symlink) must not abort bootstrap.
+  major="$({ "$active" --version 2>/dev/null || true; } | sed -n 's/.*LLVM version \([0-9][0-9]*\).*/\1/p' || true)"
+  if [ -z "$major" ]; then
+    echo "⚠ couldn't read the version of your shell's clang-tidy ($active): it may be broken. CI uses $LLVM_MAJOR."
+    echo "  Use make targets, or put $BIN_DIR first on PATH."
+  elif [ "$major" != "$LLVM_MAJOR" ]; then
     echo "⚠ your shell's clang-tidy is version ${major:-unknown} ($active), not $LLVM_MAJOR: its findings differ from CI's."
     echo "  Use make targets, or put $BIN_DIR first on PATH."
   fi

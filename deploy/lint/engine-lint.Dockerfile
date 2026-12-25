@@ -11,7 +11,8 @@ ENV DEBIAN_FRONTEND=noninteractive VYUHA_TOOLS_DIR=/opt/vyuha-tools VCPKG_ROOT=/
 # vcpkg ports need (libpq, openssl).
 RUN apt-get update && apt-get install -y --no-install-recommends \
       git curl ca-certificates jq make python3 perl autoconf automake autoconf-archive libtool bison flex \
-      linux-libc-dev
+      linux-libc-dev \
+    && rm -rf /var/lib/apt/lists/*
 # The same script CI runs, so the apt packages and the vcpkg baseline cannot drift. `py` adds the Python 3.13
 # that the nanobind bindings need (Ubuntu 24.04 ships 3.12).
 WORKDIR /opt/bootstrap

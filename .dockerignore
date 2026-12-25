@@ -1,4 +1,5 @@
-# Build context for deploy/staging/*.Dockerfile (repo root). Secrets never enter an image.
+# Build context for deploy/staging/*.Dockerfile and deploy/lint/engine-lint.Dockerfile (repo root).
+# Both rely on this file to keep .env and secrets out of the build context. Secrets never enter an image.
 **/.env
 **/.env.*
 deploy/secrets/
