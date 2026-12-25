@@ -217,8 +217,11 @@ enum class LimitKey : std::uint8_t {
   kMaxShortOptionLots,
   kNakedShortOptions,  // bool: 1 allows a short option with no cover (D-31)
   kMarginBufferPct,
+  // min_reward_risk (D-33): a ratio at the limit scale, so 2.5 is 25'000. 0 is off. Missing refuses, as for
+  // any key (the desk default row of migration 000011 is 0).
+  kMinRewardRisk,
 };
-inline constexpr std::size_t kLimitKeyCount = 21;
+inline constexpr std::size_t kLimitKeyCount = 22;
 
 enum class LimitScope : std::uint8_t { kDesk, kAccount, kTrader, kStrategy, kInstrument };
 

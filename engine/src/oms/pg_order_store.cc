@@ -141,6 +141,16 @@ namespace {
                        : std::nullopt;  // never negative: Oms
 }
 
+// order.bracket (D-58): {stop_trigger, stop_price, target_price} as numeric(18,4) decimal strings, the
+// API's form (docs/API.md), with null for a part the bracket doesn't have. NULL for an order with none.
+[[nodiscard]] std::optional<std::string> bracket_text(const OrderDetails& d, Price Bracket::*part) {
+  return d.bracket.has_value() ? std::optional{(*d.bracket.*part).to_string()} : std::nullopt;
+}
+[[nodiscard]] std::optional<std::string> bracket_text(const OrderDetails& d,
+                                                      std::optional<Price> Bracket::*part) {
+  return d.bracket.has_value() ? text(*d.bracket.*part) : std::nullopt;
+}
+
 constexpr Nanos kNanosPerMicro = 1000;
 
 constexpr const char* kUniqueViolation = "23505";
@@ -294,12 +304,15 @@ void write_event(pqxx::work& tx, const OrderEventRecord& e) {
     tx.exec(
         R"(INSERT INTO "order" (id, parent_id, client_order_id, account_id, user_id, strategy_id, source,
              instrument_id, side, qty, order_type, product, validity, price, trigger_price, market_protection_pct,
-             status, tag, is_paper, created_at, updated_at, slice_parent_id)
+             status, tag, is_paper, created_at, updated_at, slice_parent_id, bracket)
            VALUES ($1::uuid, $2::uuid, $3, $4::uuid, $5::uuid, $6::uuid, $7::order_source, $8, $9::order_side, $10,
              $11::order_type, $12::product_type, $13::validity_type, $14::numeric, $15::numeric, $16::numeric,
              $17::order_status, $18, $19,
              'epoch'::timestamptz + $20::bigint * interval '1 microsecond',
-             'epoch'::timestamptz + $21::bigint * interval '1 microsecond', $22::uuid)
+             'epoch'::timestamptz + $21::bigint * interval '1 microsecond', $22::uuid,
+             CASE WHEN $23::text IS NULL THEN NULL
+                  ELSE jsonb_build_object('stop_trigger', $23::text, 'stop_price', $24::text,
+                                          'target_price', $25::text) END)
            ON CONFLICT (id) DO NOTHING)",
         pqxx::params{id,
                      text(d.parent_id),
@@ -322,7 +335,10 @@ void write_event(pqxx::work& tx, const OrderEventRecord& e) {
                      d.is_paper.paper(),
                      d.created_at / kNanosPerMicro,
                      micros,
-                     slice_parent_id});
+                     slice_parent_id,
+                     bracket_text(d, &Bracket::stop_trigger),
+                     bracket_text(d, &Bracket::stop_price),
+                     bracket_text(d, &Bracket::target_price)});
   }
   const std::string payload = event_payload(e);
   // A retry after an unknown commit finds the row already there, so nothing is written or alerted twice.
@@ -425,6 +441,40 @@ constexpr Error kUnreadable{ErrorCode::kOrderRecovery, "oms: an open order in Po
   const auto price = Price::parse(*raw);
   ok = ok && price.has_value();
   return price.has_value() ? std::optional{*price} : std::nullopt;
+}
+
+// order.bracket as bracket_text writes it: an object whose stop_trigger is a decimal string, and whose
+// stop_price and target_price are each a decimal string, null or absent. Anything else is unreadable, so the
+// order isn't restored without its stop. `column` is jsonb_typeof(bracket), then each part's type and text.
+[[nodiscard]] std::optional<Bracket> parse_bracket(const pqxx::row_ref& row, int column, bool& ok) {
+  const auto kind = optional_field<std::string>(row, column);
+  if (!kind.has_value()) {
+    return std::nullopt;  // no bracket
+  }
+  const auto part = [&](int at, bool required) -> std::optional<Price> {
+    const auto type = optional_field<std::string>(row, at);
+    if (!type.has_value() || *type == "null") {
+      ok = ok && !required;
+      return std::nullopt;
+    }
+    if (*type != "string") {
+      ok = false;
+      return std::nullopt;
+    }
+    return parse_price(row, at + 1, ok);
+  };
+  if (*kind != "object") {
+    ok = false;
+    return std::nullopt;
+  }
+  const std::optional<Price> stop = part(column + 1, true);
+  Bracket b{.stop_price = part(column + 3, false), .target_price = part(column + 5, false)};
+  if (!stop.has_value()) {
+    ok = false;
+    return std::nullopt;
+  }
+  b.stop_trigger = *stop;
+  return b;
 }
 
 [[nodiscard]] std::optional<Uuid> parse_uuid(const pqxx::row_ref& row, int column, bool& ok) {
@@ -734,7 +784,10 @@ std::expected<std::vector<RecoveredOrder>, Error> load_open_orders(const std::st
              o.order_type::text, o.product::text, o.validity::text, o.price::text, o.trigger_price::text,
              o.market_protection_pct::text, o.status::text, o.broker_order_id, o.tag, o.is_paper,
              (extract(epoch FROM o.created_at) * 1000000)::bigint, e.seq, e.to_status::text,
-             p.id::text, p.qty, p.client_order_id
+             p.id::text, p.qty, p.client_order_id, jsonb_typeof(o.bracket),
+             jsonb_typeof(o.bracket->'stop_trigger'), o.bracket->>'stop_trigger',
+             jsonb_typeof(o.bracket->'stop_price'), o.bracket->>'stop_price',
+             jsonb_typeof(o.bracket->'target_price'), o.bracket->>'target_price'
            FROM "order" o
            LEFT JOIN order_slice_parent p ON p.id = o.slice_parent_id
            LEFT JOIN LATERAL (SELECT seq, to_status FROM order_event WHERE order_id = o.id
@@ -769,6 +822,7 @@ std::expected<std::vector<RecoveredOrder>, Error> load_open_orders(const std::st
         ok = ok && link.client_order_id.assign(row[26].as<std::string>());
         d.slice_parent = link;
       }
+      d.bracket = parse_bracket(row, 27, ok);
       if (!ok || !id || !account || !user || !source || !side || !type || !product || !validity || !status ||
           !seq || !last_status || *last_status != row[17].as<std::string>() ||
           !d.client_order_id.assign(row[2].as<std::string>()) || !d.tag.assign(row[19].as<std::string>())) {

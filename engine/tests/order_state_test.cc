@@ -1143,6 +1143,100 @@ TEST(OmsIntake, ADifferentBodyIsOrderDup) {
   EXPECT_EQ(w.oms.size(), 1U);
 }
 
+// The protective legs are part of the request (D-58): a resend that adds, drops or moves one isn't the same
+// order, and answering it with the existing one would tell the caller a stop is there that isn't.
+TEST(OmsIntake, ADifferentBracketIsOrderDup) {
+  const Bracket legs{.stop_trigger = Price::from_units(970'000),
+                     .stop_price = Price::from_units(965'000),
+                     .target_price = Price::from_units(1'040'000)};
+  const auto with = [](const std::optional<Bracket>& bracket) {
+    OrderDetails d = order_of(10);
+    d.bracket = bracket;
+    return d;
+  };
+  const auto expect_dup = [](Oms& oms, const OrderDetails& d) {
+    const auto dup = oms.intake(d);
+    ASSERT_FALSE(dup.has_value());
+    EXPECT_EQ(dup.error().code, ErrorCode::kOrderDup);
+  };
+
+  Walked plain;
+  ASSERT_TRUE(plain.oms.intake(with(std::nullopt)).has_value());
+  {
+    SCOPED_TRACE("added");
+    expect_dup(plain.oms, with(legs));
+  }
+
+  Walked w;
+  const auto first = w.oms.intake(with(legs));
+  ASSERT_TRUE(first.has_value());
+  const std::size_t events = w.sink.events.size();
+  {
+    SCOPED_TRACE("removed");
+    expect_dup(w.oms, with(std::nullopt));
+  }
+  Bracket edited = legs;
+  edited.stop_trigger = Price::from_units(975'000);
+  {
+    SCOPED_TRACE("stop_trigger");
+    expect_dup(w.oms, with(edited));
+  }
+  for (const std::optional<Price>& other :
+       {std::optional<Price>{}, std::optional{Price::from_units(960'000)}}) {
+    SCOPED_TRACE(other.has_value() ? "changed" : "dropped");
+    edited = legs;
+    edited.stop_price = other;
+    {
+      SCOPED_TRACE("stop_price");
+      expect_dup(w.oms, with(edited));
+    }
+    edited = legs;
+    edited.target_price = other;
+    {
+      SCOPED_TRACE("target_price");
+      expect_dup(w.oms, with(edited));
+    }
+  }
+
+  const auto again = w.oms.intake(with(legs));  // the same bracket is still a retry
+  ASSERT_TRUE(again.has_value());
+  EXPECT_TRUE(again->existing);
+  EXPECT_EQ(again->handle, first->handle);
+  EXPECT_EQ(w.sink.events.size(), events);
+  EXPECT_EQ(w.oms.size(), 1U);
+}
+
+// Each bracket price is stored as numeric(18,4), like price and trigger_price.
+TEST(OmsIntake, ABracketPriceThatCantBeStoredIsRefused) {
+  constexpr std::int64_t kPast = 1'000'000'000'000'000'000;  // 10^14 rupees: one unit past the column
+  const Bracket legs{.stop_trigger = Price::from_units(970'000),
+                     .stop_price = Price::from_units(965'000),
+                     .target_price = Price::from_units(1'040'000)};
+  const auto intake = [](const Bracket& bracket) {
+    Walked w;
+    OrderDetails d = order_of(10);
+    d.bracket = bracket;
+    const auto taken = w.oms.intake(d);
+    EXPECT_EQ(w.sink.events.size(), taken.has_value() ? 1U : 0U);
+    return taken.has_value() ? std::nullopt : std::optional{taken.error().code};
+  };
+  const std::vector<std::pair<const char*, void (*)(Bracket&, Price)>> prices{
+      {"stop_trigger", [](Bracket& b, Price p) { b.stop_trigger = p; }},
+      {"stop_price", [](Bracket& b, Price p) { b.stop_price = p; }},
+      {"target_price", [](Bracket& b, Price p) { b.target_price = p; }},
+  };
+  for (const auto& [name, set] : prices) {
+    SCOPED_TRACE(name);
+    for (const std::int64_t sign : {1, -1}) {
+      Bracket b = legs;
+      set(b, Price::from_units(sign * (kPast - 1)));
+      EXPECT_EQ(intake(b), std::nullopt);
+      set(b, Price::from_units(sign * kPast));
+      EXPECT_EQ(intake(b), ErrorCode::kInvalidArgument);
+    }
+  }
+}
+
 TEST(OmsIntake, ARestoredOrderIsADuplicateToo) {
   Walked w;
   RecoveredOrder r{.details = order_of(10)};

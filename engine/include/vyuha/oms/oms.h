@@ -141,8 +141,21 @@ struct SliceParent {
 // NOLINTBEGIN(readability-redundant-member-init): every field without a value gets {} so that designated
 // initializers (the only way to build these since is_paper became required, M2.2b) don't trip GCC's
 // -Wmissing-field-initializers.
+
+// The protective legs an entry asks for (M2.5c, D-58): the `order.bracket` jsonb {stop_trigger, stop_price,
+// target_price}, in price units. The stop goes as SL at stop_price, or as SL-M with none; the target rests as
+// a LIMIT, and there is none without target_price. The gate checks them with the entry (R-ORDER-SHAPE,
+// D-58 (5)) and the reward:risk with them (R-DISCIPLINE, D-33); the legs themselves are separate orders that
+// point back with parent_id.
+struct Bracket {
+  Price stop_trigger{};
+  std::optional<Price> stop_price{};
+  std::optional<Price> target_price{};
+  bool operator==(const Bracket&) const = default;
+};
+
 // What an order is: the Postgres `order` row. Only a modify changes it: qty, price and trigger_price, once
-// the broker confirms; order_event keeps what they were. parent_id is reserved for brackets (M2.5c, D-48).
+// the broker confirms; order_event keeps what they were. parent_id is a bracket leg's entry (M2.5c, D-48).
 struct OrderDetails {
   Uuid id{};
   std::optional<Uuid> parent_id{};
@@ -165,6 +178,7 @@ struct OrderDetails {
   Nanos created_at{0};
   SliceIntent slice{};                        // set only by FreezeSlicer; not stored
   std::optional<SliceParent> slice_parent{};  // set by FreezeSlicer; stored (D-48)
+  std::optional<Bracket> bracket{};           // an entry's protective legs (D-58); stored in order.bracket
   bool operator==(const OrderDetails&) const = default;
 };
 

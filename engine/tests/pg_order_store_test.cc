@@ -216,6 +216,80 @@ TEST(PgOrderStore, EveryTransitionIsWrittenAndOpenOrdersComeBack) {
   EXPECT_EQ(after->size(), 1U);
 }
 
+// M2.5c2: order.bracket (000001) holds {stop_trigger, stop_price, target_price} as numeric(18,4) decimal
+// strings, the API's form (docs/API.md), and a restart reads it back exactly.
+TEST(PgOrderStore, ABracketIsStoredAndComesBack) {
+  const std::string admin = admin_url();
+  if (admin.empty()) {
+    VYUHA_SKIP_WITHOUT_SERVICE("VYUHA_TEST_POSTGRES_URL not set");
+  }
+  const TempDb db(admin);
+  const Seeded s = seed(db.url());
+  const TickingClock clock;
+  OrderDetails full = details(s, 1, 10);
+  full.bracket = Bracket{.stop_trigger = Price::from_units(24'700'000),
+                         .stop_price = Price::from_units(24'750'500),
+                         .target_price = Price::from_units(24'000'000)};
+  OrderDetails stop_only = details(s, 2, 10);
+  stop_only.bracket = Bracket{.stop_trigger = Price::from_units(24'700'000)};
+  const OrderDetails none = details(s, 3, 10);
+  {
+    PgOrderEventWriter writer(db.url(), nullptr);
+    Oms oms(writer, clock, 8);
+    for (const OrderDetails& d : {full, stop_only, none}) {
+      const OrderHandle h = *oms.create(d);
+      ASSERT_TRUE(oms.apply(h, E::kRiskApprove));
+    }
+    wait_written(writer, 6);
+  }
+  pqxx::connection c(db.url());
+  pqxx::read_transaction tx(c);
+  EXPECT_EQ(
+      tx.query_value<std::string>("SELECT bracket::text FROM \"order\" WHERE client_order_id = 'client-1'"),
+      R"({"stop_price": "2475.0500", "stop_trigger": "2470.0000", "target_price": "2400.0000"})");
+  EXPECT_EQ(
+      tx.query_value<std::string>("SELECT bracket::text FROM \"order\" WHERE client_order_id = 'client-2'"),
+      R"({"stop_price": null, "stop_trigger": "2470.0000", "target_price": null})");
+  EXPECT_TRUE(
+      tx.query_value<bool>("SELECT bracket IS NULL FROM \"order\" WHERE client_order_id = 'client-3'"));
+
+  const auto loaded = load_open_orders(db.url());
+  ASSERT_TRUE(loaded.has_value());
+  ASSERT_EQ(loaded->size(), 3U);
+  EXPECT_EQ((*loaded)[0].details.bracket, full.bracket);
+  EXPECT_EQ((*loaded)[1].details.bracket, stop_only.bracket);
+  EXPECT_FALSE((*loaded)[2].details.bracket.has_value());
+}
+
+// A bracket that doesn't read as one (hand-edited, or a future shape) refuses recovery rather than coming
+// back without its stop.
+TEST(PgOrderStore, AnUnreadableBracketRefusesRecovery) {
+  const std::string admin = admin_url();
+  if (admin.empty()) {
+    VYUHA_SKIP_WITHOUT_SERVICE("VYUHA_TEST_POSTGRES_URL not set");
+  }
+  const TempDb db(admin);
+  const Seeded s = seed(db.url());
+  const TickingClock clock;
+  {
+    PgOrderEventWriter writer(db.url(), nullptr);
+    Oms oms(writer, clock, 8);
+    const OrderHandle h = *oms.create(details(s, 1, 10));
+    ASSERT_TRUE(oms.apply(h, E::kRiskApprove));
+    wait_written(writer, 2);
+  }
+  for (const char* bad : {R"({"stop_trigger": "abc"})", R"({"stop_trigger": null})",
+                          R"({"target_price": "1.0"})", R"({"stop_trigger": 2470})"}) {
+    {
+      pqxx::connection c(db.url());
+      pqxx::work tx(c);
+      tx.exec("UPDATE \"order\" SET bracket = $1::jsonb", pqxx::params{std::string(bad)});
+      tx.commit();
+    }
+    EXPECT_FALSE(load_open_orders(db.url()).has_value()) << bad;
+  }
+}
+
 TEST(PgOrderStore, ADisagreementBetweenOrderAndItsEventsIsRefused) {
   const std::string admin = admin_url();
   if (admin.empty()) {

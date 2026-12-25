@@ -2,6 +2,7 @@
 // totals: each limit row is measured at its own scope, the desk's against the desk, an account's against
 // that account, and so on. 18, 21 and 22 are short options, margin and discipline.
 
+#include <algorithm>
 #include <expected>
 #include <optional>
 #include <span>
@@ -550,19 +551,75 @@ void margin_commit(GateContext& ctx, const OrderDetails& o, const GateFacts& f) 
 
 // ---- rule 22: discipline ----
 
+// D-33, D-58 (6): when min_reward_risk is above 0, an opening order's bracket must make (target - entry) /
+// (entry - stop) at least that, mirrored for a sell. Integers only (invariant 8): the ratio is compared by
+// cross-multiplying in Wide, reward * scale >= limit * risk. Every factor is at most 2^64 and the limit below
+// 2^63, so no product reaches 2^127. The stop is the worse of its trigger and its limit (bracket_stop_fill).
+// No bracket, or no target, is allowed with a warning. A risk or reward of nothing or less can't be judged
+// (R-ORDER-SHAPE refuses those first): refused.
+Outcome reward_risk(const GateContext& ctx, const OrderDetails& o, const GateFacts& f) noexcept {
+  const ResolvedLimit limit = ctx.limits.resolve(LimitKey::kMinRewardRisk, o, Tightest::kLargest);
+  if (!limit.any() || limit.hard.value_or(0) < 0 || limit.soft.value_or(0) < 0) {
+    return reject();  // no limit loaded, as for any key, or a value nobody could mean
+  }
+  const std::int64_t hard = limit.hard.value_or(0);
+  const std::int64_t soft = limit.soft.value_or(0);
+  if (hard == 0 && soft == 0) {
+    return {};  // off
+  }
+  const std::int64_t asked = std::max(hard, soft);
+  if (!o.bracket.has_value() || !o.bracket->target_price.has_value()) {
+    Outcome out = warn(asked, 0);
+    out.reason = o.bracket.has_value() ? RuleReason::kNoTarget : RuleReason::kNoBracket;
+    return out;
+  }
+  const std::optional<Price> entry = detail::bracket_entry(ctx, o, f.monotonic);
+  if (!entry.has_value()) {
+    return data_missing(DataSource::kMark);
+  }
+  const bool buy = o.side == oms::Side::kBuy;
+  const Wide target = o.bracket->target_price->units();
+  const Wide stop = detail::bracket_stop_fill(o).units();
+  const Wide at = entry->units();
+  const Wide reward = buy ? target - at : at - target;
+  const Wide risk = buy ? at - stop : stop - at;
+  const auto refuse = [](std::int64_t lim, std::int64_t current, Verdict v) noexcept {
+    return Outcome{.verdict = v, .limit = lim, .current = current, .reason = RuleReason::kRewardRisk};
+  };
+  if (reward <= 0 || risk <= 0) {
+    return refuse(asked, 0, Verdict::kReject);
+  }
+  const Wide scaled = reward * kLimitScale;
+  const std::int64_t ratio = saturate(scaled / risk);
+  if (hard > 0 && scaled < Wide{hard} * risk) {
+    return refuse(hard, ratio, Verdict::kReject);
+  }
+  if (soft > 0 && scaled < Wide{soft} * risk) {
+    return refuse(soft, ratio, Verdict::kWarn);
+  }
+  return {};
+}
+
 Outcome discipline(const GateContext& ctx, const OrderDetails& o, const GateFacts& f) noexcept {
   if (ctx.discipline == nullptr || !ctx.discipline->loaded()) {
     // A paper order can't lose money, so not knowing the lockouts doesn't stop it.
-    return o.is_paper.live() ? data_missing(DataSource::kDiscipline) : Outcome{};
+    if (o.is_paper.live()) {
+      return data_missing(DataSource::kDiscipline);
+    }
+  } else {
+    // Paper and live keep separate streaks and separate lockouts (owner, 2026-11-15): a live lockout blocks
+    // live orders only, and a paper one paper orders only.
+    const std::optional<Nanos> until = ctx.discipline->locked_until(o.user_id, o.is_paper);
+    const Nanos today = md::ist_day_start(f.now);
+    if (until.has_value() && today <= *until) {
+      return reject(*until, today);
+    }
   }
-  // Paper and live keep separate streaks and separate lockouts (owner, 2026-11-15): a live lockout blocks
-  // live orders only, and a paper one paper orders only.
-  const std::optional<Nanos> until = ctx.discipline->locked_until(o.user_id, o.is_paper);
-  const Nanos today = md::ist_day_start(f.now);
-  if (until.has_value() && today <= *until) {
-    return reject(*until, today);
+  // A pure quantity cut keeps the bracket's prices, so their ratio was judged at entry (D-60 (9)).
+  if (f.pure_cut) {
+    return Outcome{};
   }
-  return {};
+  return reward_risk(ctx, o, f);
 }
 
 constexpr std::array<Rule, 3> kLateRules{{
