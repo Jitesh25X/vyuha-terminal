@@ -114,6 +114,15 @@ Agent definitions are in `.claude/agents/`.
   - test and verify results;
   - the PR link and its CI;
   - any decision needed from the owner.
+- **Speed mode until 2026-12-27 (end of day IST), then revert** (owner, 2026-12-25):
+  - **What changes:** every writer and `light-reviewer` runs on Opus. `helper` stays on Haiku.
+  - **What stays:** reviews are still a fresh instance that didn't write the code, and no agent approves its own work. The fix loop is unchanged, with all agents on Opus. Every other rule stands.
+  - **On 2026-12-28, any session first reverts the frontmatter:** set `model: opus` back to `model: sonnet` on line 5 of `.claude/agents/implementer.md`, `cpp-engine.md`, `quant-research.md`, `terminal-ui.md` and `light-reviewer.md`. Leave `code-reviewer`, `risk-reviewer`, `fixer` and `compliance-auditor` on Opus, and `helper` on Haiku. Then delete this note, and follow the rule below.
+- **When Opus is unavailable** (owner, 2026-12-25; from 2026-12-28 until Opus is back):
+  - **Opus-list diffs:** Sonnet writes and reviews anything on the Opus list above, then pushes it and opens a PR labelled `needs Opus review`. The PR is held unmerged. In the fix loop, Sonnet stands in for `fixer`, and the third block still goes to the owner.
+  - **When Opus is back:** it reviews the held PRs, oldest first, with the usual `code-reviewer` plus `risk-reviewer`, and they merge on green after that review.
+  - **Other diffs:** light-reviewer diffs (UI, docs, tests-only, tooling) keep merging on green.
+  - **Dependencies:** a task that depends on a held PR is branched from that PR's branch, not from main, and held with it.
 
 ## Style
 - C++: see `engine/CLAUDE.md` (no exceptions on hot path, `std::expected`, no heap alloc per tick).

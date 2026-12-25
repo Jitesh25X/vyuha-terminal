@@ -21,6 +21,12 @@ cmake --preset tsan  ...   # ThreadSanitizer
 cmake --preset release && ./build/release/bench/vyuha_bench
 ```
 
+`make lint-engine-linux` (Docker; CI's GCC 14 build and clang-tidy 18 on libstdc++) is optional: it is not part
+of `make lint`, `make verify` or CI. Run it before pushing engine changes. The first run, and the first after
+`make clean-space`, builds every vcpkg port (about an hour on an 8 GB Mac). macOS misses some of it: GCC-only compile errors (an unused-but-set local of class type, `always_inline`
+without `inline`) and `modernize-use-nodiscard` on classes holding a `std::atomic`. On Apple Silicon it runs as
+arm64 (`char` unsigned), so CI (x64) has the last word on char-signedness.
+
 ## Rules
 - C++23, `-Wall -Wextra -Wpedantic -Werror`, clang-tidy profile in `.clang-tidy`.
 - **Hot path** (core thread, IO decode): no exceptions (`-fno-exceptions` is not global, but hot-path code must be `noexcept`), no heap allocation per tick/intent (use pools), no locks, no logging with formatting on the core thread (Quill's async backend only), no `std::function` in inner loops.

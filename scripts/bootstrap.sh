@@ -253,7 +253,30 @@ do_cpp() {
   version_ge "$cmake_version" "$CMAKE_FLOOR" || die "CMake $cmake_version < $CMAKE_FLOOR"
   setup_vcpkg
   ok "cpp ready: cmake $cmake_version, $(clang-format --version | head -1)"
+  if [ $platform = macos ]; then check_shell_clang_tidy; fi
   path_hint
+}
+
+# make targets put $BIN_DIR (LLVM $LLVM_MAJOR) first; a plain `clang-tidy` in your shell or editor uses whatever
+# is first on *your* PATH, so say when that is another major version.
+check_shell_clang_tidy() {
+  local shell_path="$USER_PATH" active major
+  # Under make, the Makefile has already prepended $BIN_DIR: look past that copy.
+  if [ -n "${MAKELEVEL:-}" ]; then shell_path="${shell_path#"$BIN_DIR":}"; fi
+  active="$(PATH="$shell_path" command -v clang-tidy 2>/dev/null || true)"
+  if [ -z "$active" ]; then
+    log "no clang-tidy on your shell PATH: use make targets, or add $BIN_DIR to PATH"
+    return
+  fi
+  # Warn-only, like the Node check: a clang-tidy that fails to run (stale symlink) must not abort bootstrap.
+  major="$({ "$active" --version 2>/dev/null || true; } | sed -n 's/.*LLVM version \([0-9][0-9]*\).*/\1/p' || true)"
+  if [ -z "$major" ]; then
+    echo "⚠ couldn't read the version of your shell's clang-tidy ($active): it may be broken. CI uses $LLVM_MAJOR."
+    echo "  Use make targets, or put $BIN_DIR first on PATH."
+  elif [ "$major" != "$LLVM_MAJOR" ]; then
+    echo "⚠ your shell's clang-tidy is version ${major:-unknown} ($active), not $LLVM_MAJOR: its findings differ from CI's."
+    echo "  Use make targets, or put $BIN_DIR first on PATH."
+  fi
 }
 
 setup_vcpkg() {
