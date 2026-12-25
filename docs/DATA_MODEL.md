@@ -40,7 +40,7 @@ Four stores, each with one job:
 | `risk_limit` | Limit catalogue values by scope | Keys in `RISK_ENGINE.md §2`. Desk defaults are seeded by migration 000011; a seeded row has `updated_by` NULL until a user edits it, and only a desk row may (constraint `risk_limit_updated_by_seed_only`) |
 | `kill_switch` | Kill switch history/current | One active row per scope |
 | `discipline_state` | Loss/win streaks and lockouts | Keyed by `(user_id, is_paper)`: paper and live streaks and lockouts are separate (migration 000012); `is_paper` has no default, so every writer names the mode. Streaks count **trading days only**; no-trade days don't break a streak |
-| `cost_schedule` | Effective-dated charges | Must carry `source_url` + `verified_by` before use in live P&L |
+| `cost_schedule` | Effective-dated charges | Must carry `source_url` + `verified_by` before use in live P&L; `verified_by` and `verified_at` are set together. Dates are inclusive; an open row has `effective_to` NULL. `product`, `share_group` (BSE equity only) and `underlying` (futures and options only) narrow a row; NULL = any. `applies_to` lists the components a `pct_of_components` row (GST) is charged on; basis `pct_intrinsic` is STT on exercised options; `note` records a weak source or start date. One row per key and `effective_from`, with NULLs equal (migration 000016) |
 | `dataset`, `download_job` | Data lake catalogue and jobs | Idempotent by (instrument, interval, source, range) |
 | `backtest_run` | Backtest jobs and metrics | `sweep_id`, `split` for walk-forward |
 | `workspace_layout`, `watchlist`, `alert_rule`, `alert_event` | UI state and alerts | |

@@ -90,22 +90,50 @@ Strategy code runs in a separate process (`strategy_host`) with:
 - The report flags overfitting risk: number of combinations tried, and in-sample vs out-of-sample Sharpe decay. Deflated Sharpe ratio is post-MVP.
 
 ## 5. Indian cost model (`quant/src/vyuha_quant/costs`)
-Components are computed per fill from `cost_schedule` (effective-dated):
+Charges are computed per fill from `cost_schedule`, on the rates in force on the fill's IST trade date. Turnover is price × quantity, which for options is the premium. Amounts are `Decimal` in ₹ from end to end.
 
 | Component | Basis | Applies to |
 |---|---|---|
-| Brokerage | Per order: flat (capped) or % turnover, by broker/segment/product | all |
-| STT / CTT | % of turnover (equity: by delivery vs intraday and side; futures: sell side; options: premium on sell, intrinsic on exercise) | all |
-| Exchange transaction charges | % of turnover (premium for options), by exchange/segment | all |
-| SEBI turnover fee | per ₹ crore of turnover | all |
+| Brokerage | Per executed order: flat, or % of turnover up to a cap, by broker/segment/product | all |
+| STT | % of turnover (equity: by delivery vs intraday and side; futures: sell side; options: premium on sell, intrinsic value on exercise) | all |
+| Exchange transaction charges | % or ₹ per crore of turnover (premium for options), by exchange/segment; on BSE also by share group and option underlying | all |
+| SEBI turnover fee | ₹ per crore of turnover | all |
 | Stamp duty | % of buy-side turnover, by segment/product | buy |
-| GST | % of (brokerage + exchange txn + SEBI fee) | all |
-| IPFT (NSE) | % of turnover where applicable | per schedule |
-| DP charges | flat per scrip per day on delivery sells | CNC sells |
+| IPFT (NSE) | ₹ per crore of turnover, on top of the exchange charge; nil on BSE | all |
+| GST | % of the components the row lists in `applies_to`: brokerage, exchange charge, IPFT and DP charge, plus the SEBI fee from 2022-07-18 | all |
+| DP charge | flat per scrip per day | CNC sells |
 
-- **Rates are data, not code.** Seed `cost_schedule` at M4 from the brokers' published charges pages and the exchange circulars in force on the seed date, and record `source_url` and `verified_by`. Rates change (e.g. STT revisions in Union Budgets), so each row has `effective_from/effective_to`, and a backtest uses the rates in force on each trade date.
-- Unit tests: one hand-calculated contract note per segment (EQ delivery, EQ intraday, futures, options buy, options sell) must match to ₹0.01.
-- Backtest report shows total costs and a per-component breakdown, plus "costs as % of gross P&L".
+**Rates are data, not code.**
+- `costs/schedule.csv` holds every rate with its `source_url`, dates and a `note` where a source or date is weak. `vyuha-quant costs seed` loads it: one transaction, audited, safe to repeat. The file is the truth for unverified rows: new and changed ones are written unverified, and any that aren't in the file are deleted, with their contents in the audit log.
+- A verified row keeps its sign-off, and the seed can change it in one way only: give an open row the end date in the file, when nothing else differs (owner, 2026-12-26 (M4.2)). That is how a rate is replaced: end the old row in the file and add the new one, which arrives unverified, so live P&L stops at its start date until it is signed off. Any other difference on a verified row, or two rows that would apply to one charge on one day, stops the seed without changing anything. Verified rows the file doesn't have are reported.
+- **Limit:** these commands can't correct the days a verified row already covers. Nothing changes silently, but the row stays in use as signed off. A corrected rate, end date or source for that row stops the seed. A corrected identifying column (e.g. its `underlying`) may not: the corrected row is added, and the wrong one stays in use and is only listed under `verified_not_in_schedule`. Ending an open row and adding a successor replaces it from a later date only; it is for a real rate change, not a correction. Correcting a verified row needs a procedure the owner approves.
+- `vyuha-quant costs verify --user NAME [--component C] [--broker B]` records that an admin has checked the rates against their sources. It signs only rows that match the packaged file exactly, and refuses if an unverified row asked for doesn't. It lists the rows it signed. Live P&L asks for `require_verified=True`, which refuses unverified rows. The caller always chooses: there is no default.
+- `pct_*` rates are fractions (0.1 % = 0.001), `per_crore` rates are ₹ per 1,00,00,000, and `flat_*` rates are ₹. Dates are inclusive. 2022-01-01 is where the covered history starts, not when those rates began.
+- Before 2024-10-01 exchanges charged volume slabs; the rate used is the flat one brokers charged clients (owner, 2026-12-26 (M4.2)).
+
+**Lookup.** The most specific row wins: one that sets product, share group or underlying beats one that leaves it NULL. A missing rate, or two rows that fit equally well, is an error that names the key and date; no other rate is used instead. A charge that is really nil is a row with rate 0. `underlying` is the index name, or `STOCK` for every single-stock contract. Broker `sim` has no rates: paper trading passes the broker profile it wants.
+
+**Per fill.** Charges are kept unrounded. Brokerage is worked out on the order's cumulative turnover and each fill gets the increase, so an order costs the same however it was filled. A freeze-quantity slice is an order of its own.
+
+**Exercise at expiry** is a separate event, not a sell fill: the long holder pays STT on intrinsic value and nothing else. Only options on the indices known to settle in cash (`CASH_SETTLED_INDICES`) can be exercised.
+
+**Daily contract note** (one account, one IST day). STT and stamp duty round to the nearest rupee per contract and every other component to the paisa, half up (`ROUND_HALF_UP`). The total adds up the rounded STT and stamp duty of each contract; the other components are summed unrounded over the day and rounded once. Intraday STT is charged on the sell price, though Zerodha's example uses the day's average of buy and sell prices. All of this is *provisional* until checked against a real contract note (owner, 2026-12-26 (M4.2)). The DP charge is returned apart from the total because brokers debit it from the ledger, not on the note.
+
+**Known gaps** (the engine raises an error):
+- BSE cash before 2022-12-01, except groups X, XT, Z, ZP, SS, ST, M, MT, TS and MS; groups NS and NT before 2027-01-01.
+- BSE futures and options before 2023-05-24; SENSEX and BANKEX options from 2023-11-01 to 2024-05-12; SENSEX50 and stock options before 2024-10-01.
+- Upstox delivery and intraday brokerage before 2025-03-15, and its DP charge before 2024-11-01.
+- Exercise of a stock option, under `STOCK` or its own symbol, or of an index not on the list: physical settlement (its brokerage and delivery STT) is not modelled, so it is refused until that is specified (owner, 2026-12-26 (M4.2)).
+
+**Not modelled** (the engine doesn't notice):
+- A CNC buy and sell of the same share on one day is charged as delivery.
+- The lower DP charge for women first holders; Zerodha's extra ₹20 per order on F&O cash shortfall; Upstox's Plus plan.
+- Upstox's price of ₹10 per API order to 2025-12-31: Upstox costs up to that date may be overstated by up to ₹10 an order (owner, 2026-12-26 (M4.2)).
+- Physical settlement of a stock future held to expiry, which the engine never sees: its brokerage and delivery STT.
+- The NSE waiver on Nifty India FPI 150 contracts, and call-and-trade or auto square-off fees.
+- BSE-exclusive scrips in groups E, F, FC, G, GC, W and T are charged ₹375 per crore, though BSE's notice gives that rate for non-exclusive scrips only; the rows carry a note (owner, 2026-12-26 (M4.2)).
+
+Tests: one hand-calculated contract note per segment (EQ delivery, EQ intraday, futures, options buy, options sell) must match to ₹0.01. The backtest report shows total costs and a per-component breakdown, plus "costs as % of gross P&L".
 
 ## 6. Metrics (definitions in `quant/src/vyuha_quant/backtest/metrics.py`)
 CAGR; annualised volatility (√252 × daily stdev); Sharpe (excess over `RISK_FREE_RATE`, daily, annualised); Sortino (downside deviation); max drawdown (₹ and %) and duration; Calmar; win rate; average win/loss; profit factor; expectancy in ₹ and in R (R = initial risk per trade from bracket stop, when present); exposure % (time in market); turnover; number of trades; average holding time; longest losing streak (in trading days); cost breakdown; monthly returns table; best/worst day.
