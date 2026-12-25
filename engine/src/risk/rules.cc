@@ -416,6 +416,12 @@ Outcome stop_trigger(const GateContext& ctx, const OrderDetails& o, const Instru
 }
 
 Outcome fat_finger(const GateContext& ctx, const OrderDetails& o, const GateFacts& f) noexcept {
+  // A pure quantity cut changes no price and can only reduce the order's own size, and cancelling the order
+  // outright is already ungated. So neither a feed outage nor a market or circuit band that has moved since
+  // the order was placed may block it, a live order's included (D-61).
+  if (f.pure_cut) {
+    return {};
+  }
   const InstrumentRef* known = f.instrument;
   const bool has_band =
       known != nullptr && known->lower_circuit.has_value() && known->upper_circuit.has_value();
