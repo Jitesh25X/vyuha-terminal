@@ -150,7 +150,8 @@ struct GateFacts {
   bool modify{false};
   // A modify that only cuts the quantity, with no price or trigger in the request (the R-KILL exemption's
   // test): the bracket's prices were judged when the entry was placed, so they aren't again (D-60 (9)), nor
-  // are the order's own: R-FAT-FINGER passes it (D-61).
+  // are the order's own: R-FAT-FINGER passes it (D-61). R-ORDER-VALUE passes one of a MARKET or SL-M order
+  // when there is no fresh LTP to value it at (D-62).
   bool pure_cut{false};
 };
 
@@ -256,7 +257,8 @@ class RiskGate {
   //    size); the shape, fat-finger, value and freeze rules see the new qty, price and trigger.
   //  - A pure cut (a smaller qty, no price or trigger in the request) skips R-KILL (D-59) and passes
   //    R-FAT-FINGER whatever the LTP, trigger or circuit band (D-61); a bracketed entry's bracket price
-  //    checks are skipped too (D-60 (9)). A cut that names a price or trigger, even an unchanged one, gets
+  //    checks are skipped too (D-60 (9)). R-ORDER-VALUE passes one of a MARKET or SL-M order when there is
+  //    no fresh LTP to value it at (D-62). A cut that names a price or trigger, even an unchanged one, gets
   //    none of this.
   // A modify that asks for nothing, for a qty at or below what has filled, or for an order that has ended,
   // is refused R-ORDER-SHAPE. The approval is spent by OrderRouter::modify; one approved here for an order

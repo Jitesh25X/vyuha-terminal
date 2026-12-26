@@ -1,6 +1,7 @@
 // RiskGate::evaluate_modify (M2.5c1, D-59): the chain on the order as it would be after the modify, with the
 // direction judged on the change; and ApprovedModify's own guarantees (invariant 1).
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -11,6 +12,7 @@
 #include <tuple>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -682,11 +684,9 @@ TEST(PureCutGate, EveryOtherRuleStillAppliesToACutOnAStaleLtp) {
   EXPECT_EQ(refusal(d.modify(live, {.qty = 4}).rejection), "R-SESSION");
 }
 
-// Today's behaviour, not a ruling: R-ORDER-VALUE (rule 11) values a MARKET order at a fresh LTP and an SL-M
-// at the higher of its trigger and a fresh LTP, so with a stale LTP it refuses even a pure cut of either,
-// which D-61 lets past R-FAT-FINGER only. Whether a cut should skip that too is an open question for the
-// owner; change this test with the answer.
-TEST(PureCutGate, ACutOfAMarketOrSlMOrderOnAStaleLtpIsStillRefusedByOrderValue) {
+// D-62: R-ORDER-VALUE values a MARKET order at a fresh LTP and an SL-M at the higher of its trigger and a
+// fresh LTP; with a stale one it passes a pure cut of either. More below, from unpriced_order on.
+TEST(PureCutGate, ACutOfAMarketOrSlMOrderPassesOnAFreshAndOnAStaleLtp) {
   ModDesk d;
   for (const oms::OrderType type : {oms::OrderType::kMarket, oms::OrderType::kSlM}) {
     for (const Side side : {Side::kBuy, Side::kSell}) {
@@ -703,7 +703,7 @@ TEST(PureCutGate, ACutOfAMarketOrSlMOrderOnAStaleLtpIsStillRefusedByOrderValue) 
       d.tick(kEquity, rupees(100), d.clock.monotonic());
       EXPECT_EQ(refusal(d.modify(o, {.qty = 4}).rejection), "approved");
       d.clock.advance(kLtpMaxAge + 1);
-      EXPECT_EQ(refusal(d.modify(o, {.qty = 4}).rejection), "R-ORDER-VALUE");
+      EXPECT_EQ(refusal(d.modify(o, {.qty = 4}).rejection), "approved");
     }
   }
 }
@@ -740,6 +740,255 @@ RC_GTEST_PROP(PureCutGate, NeverRefusedOrWarnedByFatFinger, ()) {
   const ModifyDecision cut = d.modify(o, {.qty = qty});
   RC_ASSERT(cut.approved.has_value());
   RC_ASSERT(cut.warning_count == 0U);
+}
+
+// ---- a pure cut of a MARKET or SL-M order with no fresh LTP to value it at (D-62) ----
+
+// Paper, 10 of the equity: a MARKET order, or an SL-M with its trigger on the right side of the LTP of 100.
+OrderDetails unpriced_order(const ModDesk& d, oms::OrderType type, Side side) {
+  OrderDetails o = d.order();
+  o.side = side;
+  o.order_type = type;
+  o.price.reset();
+  if (type == oms::OrderType::kSlM) {
+    o.trigger_price = mirrored(rupees(101), side);
+  }
+  return o;
+}
+
+// Why there is no fresh LTP.
+enum class Outage : std::uint8_t { kStale, kNeverTicked, kPaused };
+constexpr std::int64_t kNoTicks = 30;  // the equity's twin, with no tick ever
+
+class CutWithNoLtp : public testing::TestWithParam<std::tuple<oms::OrderType, Side, Outage>> {
+ protected:
+  void SetUp() override {
+    const InstrumentRef twin = *desk_.instruments.find(kEquity);
+    ASSERT_TRUE(desk_.instruments.put(kNoTicks, twin));
+    OrderDetails details = unpriced_order(desk_, type(), std::get<1>(GetParam()));
+    if (outage() == Outage::kNeverTicked) {
+      details.instrument_id = kNoTicks;
+    }
+    order_ = desk_.working(details);
+    if (outage() != Outage::kNeverTicked) {
+      // The control: with a fresh LTP a raise passes, so the refusals below are the outage's. It is also the
+      // gate's first look at the clocks, which a pause is measured from.
+      ASSERT_EQ(refusal(desk_.modify(order_, {.qty = 11}).rejection), "approved");
+    }
+    if (outage() == Outage::kStale) {
+      desk_.clock.advance(kLtpMaxAge + 1);
+    } else if (outage() == Outage::kPaused) {
+      desk_.clock.step_wall(kPauseGap + 1);  // the tick still looks young, but predates the pause
+    }
+  }
+  [[nodiscard]] static oms::OrderType type() { return std::get<0>(GetParam()); }
+  [[nodiscard]] static Outage outage() { return std::get<2>(GetParam()); }
+  ModDesk& desk() { return desk_; }
+  [[nodiscard]] const oms::Order& order() const { return order_; }
+  // R-ORDER-VALUE's own answer to a modify: in the full chain R-FAT-FINGER refuses an SL-M first.
+  [[nodiscard]] std::string_view value_rule_alone(const ModifyRequest& request) {
+    std::vector<Rule> only;
+    for (const Rule& r : all_rules()) {
+      if (r.code == RuleCode::kOrderValue) {
+        only.push_back(r);
+      }
+    }
+    const RiskGate gate = RiskGate::create(only, desk_.clock).value();
+    return refusal(gate.evaluate_modify(desk_.ctx, order_, request).rejection);
+  }
+
+ private:
+  ModDesk desk_;
+  oms::Order order_{.details = desk_.order()};  // SetUp replaces it
+};
+
+TEST_P(CutWithNoLtp, APureCutIsApprovedWithNoWarning) {
+  const ModifyDecision cut = desk().modify(order(), {.qty = 4});
+  EXPECT_EQ(refusal(cut.rejection), "approved");
+  EXPECT_TRUE(cut.approved.has_value());
+  EXPECT_EQ(cut.warning_count, 0U);
+}
+
+TEST_P(CutWithNoLtp, EverythingElseStillNeedsTheFreshLtp) {
+  const std::string_view first = type() == oms::OrderType::kSlM ? "R-FAT-FINGER" : "R-ORDER-VALUE";
+  EXPECT_EQ(refusal(desk().modify(order(), {.qty = 12}).rejection), first);
+  EXPECT_EQ(value_rule_alone({.qty = 12}), "R-ORDER-VALUE");
+  EXPECT_EQ(refusal(desk().gate.evaluate(desk().ctx, order().details).rejection), first);
+  if (type() == oms::OrderType::kSlM) {  // a MARKET order takes no trigger: R-ORDER-SHAPE
+    const std::optional<Price> own = order().details.trigger_price;
+    const std::optional<Price> moved = mirrored(rupees(102), order().details.side);
+    for (const ModifyRequest& request :
+         {ModifyRequest{.trigger = moved}, ModifyRequest{.qty = 4, .trigger = moved},
+          ModifyRequest{.qty = 4, .trigger = own}}) {
+      EXPECT_EQ(refusal(desk().modify(order(), request).rejection), first);
+      EXPECT_EQ(value_rule_alone(request), "R-ORDER-VALUE");
+    }
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(ModifyGate, CutWithNoLtp,
+                         testing::Combine(testing::Values(oms::OrderType::kMarket, oms::OrderType::kSlM),
+                                          testing::Values(Side::kBuy, Side::kSell),
+                                          testing::Values(Outage::kStale, Outage::kNeverTicked,
+                                                          Outage::kPaused)),
+                         [](const testing::TestParamInfo<CutWithNoLtp::ParamType>& info) {
+                           const Outage outage = std::get<2>(info.param);
+                           const std::string why = outage == Outage::kStale         ? "Stale"
+                                                   : outage == Outage::kNeverTicked ? "NeverTicked"
+                                                                                    : "Paused";
+                           return std::string(std::get<0>(info.param) == oms::OrderType::kMarket ? "Market"
+                                                                                                 : "SlM") +
+                                  (std::get<1>(info.param) == Side::kBuy ? "Buy" : "Sell") + why;
+                         });
+
+// With a fresh LTP the value and lot limits judge the cut, and with none they don't. The limits are tightened
+// after the order was placed.
+void expect_limit_judges_a_cut(LimitKey key, oms::OrderType type, Side side, bool hard) {
+  SCOPED_TRACE(testing::Message() << "limit " << static_cast<int>(key) << ", type " << static_cast<int>(type)
+                                  << ", side " << static_cast<int>(side) << ", hard " << hard);
+  ModDesk d;
+  const oms::Order o = d.working(unpriced_order(d, type, side));
+  // An SL-M is valued at the higher of its trigger (101 to buy, 99 to sell) and the LTP of 100.
+  const Price unit = type == oms::OrderType::kSlM && side == Side::kBuy ? rupees(101) : rupees(100);
+  d.clear_limits(key);
+  d.limit(key, key == LimitKey::kMaxOrderValue ? 4 * unit.units() : 4 * kFromScale, LimitScope::kDesk, hard);
+  const ModifyDecision at_limit = d.modify(o, {.qty = 4});
+  EXPECT_EQ(refusal(at_limit.rejection), "approved");
+  EXPECT_EQ(at_limit.warning_count, 0U);
+  const ModifyDecision over = d.modify(o, {.qty = 5});
+  EXPECT_EQ(refusal(over.rejection), hard ? "R-ORDER-VALUE" : "approved");
+  EXPECT_EQ(over.warning_count, hard ? 0U : 1U);
+  EXPECT_EQ(over.warnings.front().code == RuleCode::kOrderValue, !hard);
+  d.clock.advance(kLtpMaxAge + 1);
+  const ModifyDecision stale = d.modify(o, {.qty = 5});
+  EXPECT_EQ(refusal(stale.rejection), "approved");
+  EXPECT_EQ(stale.warning_count, 0U);
+}
+
+TEST(PureCutGate, ACutOfAMarketOrSlMOrderFacesTheValueAndLotLimitsOnlyOnAFreshLtp) {
+  for (const LimitKey key : {LimitKey::kMaxOrderValue, LimitKey::kMaxOrderQtyLots}) {
+    for (const oms::OrderType type : {oms::OrderType::kMarket, oms::OrderType::kSlM}) {
+      for (const Side side : {Side::kBuy, Side::kSell}) {
+        expect_limit_judges_a_cut(key, type, side, /*hard=*/true);
+        expect_limit_judges_a_cut(key, type, side, /*hard=*/false);
+      }
+    }
+  }
+}
+
+TEST(PureCutGate, ACutOfABracketedSlMEntryPassesOnAStaleLtp) {
+  ModDesk d;
+  OrderDetails details = unpriced_order(d, oms::OrderType::kSlM, Side::kBuy);  // trigger 101
+  details.bracket = oms::Bracket{.stop_trigger = rupees(97), .target_price = rupees(104)};
+  const oms::Order o = d.working(details);
+  d.clear_limits(LimitKey::kMaxOrderValue);
+  d.limit(LimitKey::kMaxOrderValue, rupees(404).units());  // 4 at the trigger
+  EXPECT_EQ(refusal(d.modify(o, {.qty = 5}).rejection), "R-ORDER-VALUE");
+  EXPECT_EQ(refusal(d.modify(o, {.qty = 4}).rejection), "approved");
+  d.clock.advance(kLtpMaxAge + 1);
+  const ModifyDecision cut = d.modify(o, {.qty = 5});
+  EXPECT_EQ(refusal(cut.rejection), "approved");
+  EXPECT_EQ(cut.warning_count, 0U);
+  EXPECT_EQ(refusal(d.modify(o, {.qty = 5, .trigger = rupees(101)}).rejection), kBracketBandText);
+  EXPECT_EQ(refusal(d.modify(o, {.qty = 12}).rejection), kBracketBandText);
+}
+
+// R-ORDER-VALUE on its own, because earlier rules refuse these first in the full chain: the skip is only for
+// a missing LTP, not for a contract that can't be checked or a LIMIT or SL order with no price.
+TEST(PureCutGate, OrderValueStillRefusesACutItCannotCheckForAnotherReason) {
+  ModDesk d;
+  std::vector<Rule> only;
+  for (const Rule& r : all_rules()) {
+    if (r.code == RuleCode::kOrderValue) {
+      only.push_back(r);
+    }
+  }
+  const RiskGate value = RiskGate::create(only, d.clock).value();
+  const auto cut = [&](const OrderDetails& details) {
+    return refusal(value.evaluate_modify(d.ctx, ModDesk::unseeded(details), {.qty = 4}).rejection);
+  };
+  d.clock.advance(kLtpMaxAge + 1);
+  OrderDetails market = unpriced_order(d, oms::OrderType::kMarket, Side::kBuy);
+  EXPECT_EQ(cut(market), "approved");
+  market.instrument_id = 31;  // not in the master
+  EXPECT_EQ(cut(market), "R-ORDER-VALUE");
+  InstrumentRef bad = *d.instruments.find(kEquity);
+  bad.lot_size = 0;
+  ASSERT_TRUE(d.instruments.put(31, bad));
+  EXPECT_EQ(cut(market), "R-ORDER-VALUE");
+  for (const oms::OrderType type : {oms::OrderType::kLimit, oms::OrderType::kSl}) {
+    OrderDetails priced = d.buy(10);
+    priced.order_type = type;
+    EXPECT_EQ(cut(priced), "approved");  // valued at its own price
+    priced.price.reset();
+    EXPECT_EQ(cut(priced), "R-ORDER-VALUE");
+  }
+}
+
+// What an outage still does to a live cut: with positions loaded it is reducing, so stale marks, Greeks and
+// margin don't matter. With none loaded it counts as opening (D-27) and is refused for the positions.
+TEST(PureCutGate, ALiveCutPassesOnStaleMarksGreeksAndMarginButNotWithoutPositions) {
+  for (const oms::OrderType type : {oms::OrderType::kMarket, oms::OrderType::kSlM}) {
+    for (const std::int64_t instrument : {kEquity, kFuture, kOption}) {
+      for (const Side side : {Side::kBuy, Side::kSell}) {
+        SCOPED_TRACE(testing::Message() << "type " << static_cast<int>(type) << ", instrument " << instrument
+                                        << ", side " << static_cast<int>(side));
+        ModDesk d;
+        OrderDetails details = unpriced_order(d, type, side);
+        details.is_paper = oms::kLiveOrder;
+        details.instrument_id = instrument;
+        details.qty = 130;  // two of the option's lots
+        const oms::Order o = d.working(details);
+        d.clock.advance(Nanos{10} * kNanosPerMinute);  // past every age limit
+        EXPECT_EQ(refusal(d.modify(o, {.qty = 65}).rejection), "approved");
+        d.sb.set_positions_loaded(false);
+        EXPECT_EQ(refusal(d.modify(o, {.qty = 65}).rejection), "R-DATA-MISSING:positions");
+        d.ctx.accounts.find(kAccount)->session_connected = false;
+        EXPECT_EQ(refusal(d.modify(o, {.qty = 65}).rejection), "R-SESSION");
+      }
+    }
+  }
+}
+
+// Rule 18 runs for a reducing order too: a hedge sell cut to a quantity that still leaves a short bare is
+// refused, outage or not.
+TEST(PureCutGate, ACutOfAMarketHedgeSellIsStillRefusedIfItUncoversAShort) {
+  ModDesk d;
+  d.fill(Side::kBuy, 130, rupees(100), kOption);
+  d.fill(Side::kSell, 130, rupees(100), kOption2);
+  OrderDetails details = unpriced_order(d, oms::OrderType::kMarket, Side::kSell);
+  details.instrument_id = kOption;
+  details.qty = 130;
+  const oms::Order o = d.working(details);
+  d.clock.advance(kLtpMaxAge + 1);
+  EXPECT_EQ(refusal(d.modify(o, {.qty = 65}).rejection), "R-SHORT-OPT-UNCOVER");
+}
+
+// Whatever the LTP, the limits and the cut: with no fresh LTP a pure cut of a MARKET or SL-M order passes
+// R-ORDER-VALUE, and with one it passes exactly when it is inside both limits (D-62).
+RC_GTEST_PROP(PureCutGate, OrderValueJudgesAnUnpricedCutOnlyOnAFreshLtp, ()) {
+  ModDesk d;
+  const Side side = *rc::gen::element(Side::kBuy, Side::kSell);
+  const auto type = *rc::gen::element(oms::OrderType::kMarket, oms::OrderType::kSlM);
+  const bool stale = *rc::gen::arbitrary<bool>();
+  const auto ltp = *rc::gen::inRange<std::int64_t>(1, 400);
+  const auto qty = *rc::gen::inRange<std::int32_t>(1, 10);
+  const auto max_value = *rc::gen::inRange<std::int64_t>(1, 2'000);
+  const auto max_lots = *rc::gen::inRange<std::int64_t>(1, 10);
+  const oms::Order o = d.working(unpriced_order(d, type, side));
+  d.clear_limits(LimitKey::kMaxOrderValue);
+  d.limit(LimitKey::kMaxOrderValue, rupees(max_value).units());
+  d.clear_limits(LimitKey::kMaxOrderQtyLots);
+  d.limit(LimitKey::kMaxOrderQtyLots, max_lots * kFromScale);
+  d.tick(kEquity, rupees(ltp), d.clock.monotonic());
+  if (stale) {
+    d.clock.advance(kLtpMaxAge + 1);
+  }
+  const std::int64_t trigger = side == Side::kBuy ? 101 : 99;
+  const std::int64_t unit = type == oms::OrderType::kSlM ? std::max(ltp, trigger) : ltp;
+  const bool inside = qty * unit <= max_value && qty <= max_lots;
+  const ModifyDecision cut = d.modify(o, {.qty = qty});
+  RC_ASSERT(refusal(cut.rejection) == (stale || inside ? "approved" : "R-ORDER-VALUE"));
 }
 
 // ---- what a modify must be before the rules look at it ----
