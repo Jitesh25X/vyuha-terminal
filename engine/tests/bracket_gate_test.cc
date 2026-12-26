@@ -883,16 +883,18 @@ TEST(BracketPureCut, TheBracketChecksAreSkippedWithAStaleLtpAndTheRatioToo) {
   EXPECT_EQ(check_pure_cut(d, RuleCode::kOrderShape, o, true).verdict, Verdict::kPass);
 }
 
-// End to end, a stale LTP still refuses a cut of a LIMIT entry, but through plain R-FAT-FINGER (rule 10,
-// D-22), which needs a fresh LTP for any priced order; no bracket check refuses it.
-TEST(BracketPureCut, AStaleLtpRefusesTheCutThroughFatFingerNotTheBracket) {
+// End to end with a stale LTP: neither the bracket checks nor R-FAT-FINGER (D-61) refuse the cut. The same
+// cut with the order's own price is checked in full.
+TEST(BracketPureCut, AStaleLtpDoesNotRefuseTheCut) {
   BracketDesk d;
   const RiskGate gate = RiskGate::create(d.chain, d.clock).value();
   const oms::Order o = resting(d);
   d.clock.advance(kLtpMaxAge + 1);
   const ModifyDecision cut = gate.evaluate_modify(d.ctx, o, {.qty = 5});
-  ASSERT_TRUE(cut.rejection.has_value());
-  EXPECT_TRUE(reason_text(*cut.rejection).starts_with("R-FAT-FINGER")) << reason_text(*cut.rejection);
+  EXPECT_TRUE(cut.approved.has_value()) << (cut.rejection ? reason_text(*cut.rejection) : "");
+  const ModifyDecision priced = gate.evaluate_modify(d.ctx, o, {.qty = 5, .price = rupees(100)});
+  ASSERT_TRUE(priced.rejection.has_value());
+  EXPECT_EQ(reason_text(*priced.rejection), "R-ORDER-SHAPE:bracket-band");
 }
 
 TEST(BracketPureCut, TheSlicedCheckStillApplies) {
