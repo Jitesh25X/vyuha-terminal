@@ -3,18 +3,50 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, suppress
 from typing import Any
 
 import asyncpg
 
 Conn = Any  # asyncpg.Connection (asyncpg ships no type hints)
+_CLOSE_WAIT_S = 2.0  # for a polite goodbye; then asyncpg aborts the connection
 
 
 async def connect(dsn: str) -> Conn:
     conn = await asyncpg.connect(dsn, server_settings={"timezone": "UTC", "application_name": "vyuha-quant"})
-    await conn.set_type_codec("jsonb", encoder=json.dumps, decoder=json.loads, schema="pg_catalog")
+    try:
+        await conn.set_type_codec("jsonb", encoder=json.dumps, decoder=json.loads, schema="pg_catalog")
+    except (
+        BaseException
+    ):  # nobody else can close it: guards a failed setup, and asyncpg versions that query here
+        conn.terminate()
+        raise
     return conn
+
+
+@asynccontextmanager
+async def session(dsn: str, limit_s: float) -> AsyncIterator[Conn]:
+    """A connection that is gone after `limit_s`, even if the server accepted it and then stopped answering.
+
+    Cancelling the work isn't enough for that: the rollback, the unlock and the close that follow would each
+    wait for the server too. Dropping the connection fails whichever of them is waiting, and an uncommitted
+    transaction can't take effect after a thaw. A COMMIT already sent may."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + limit_s
+    async with asyncio.timeout_at(deadline):
+        conn = await connect(dsn)
+    drop = loop.call_at(deadline, conn.terminate)
+    try:
+        yield conn
+    finally:
+        try:
+            with suppress(Exception):  # the work is over: a goodbye that fails doesn't change how it went
+                await conn.close(timeout=_CLOSE_WAIT_S)
+        finally:
+            drop.cancel()
 
 
 async def audit(conn: Conn, action: str, entity: str, entity_id: str | None, payload: dict[str, Any]) -> None:

@@ -38,3 +38,23 @@ func CanReceiveMarketData(m *Mapping, accountDataEntitled bool) bool {
 func SeesAllAccounts(role string) bool {
 	return role == RoleAdmin || role == RoleRiskManager
 }
+
+// CanStartDownload: a historical download uses the account's data feed, so ADR-009's rule holds for every
+// role, admin included: mapped with can_view, and the account data-entitled.
+func CanStartDownload(role string, m *Mapping, accountDataEntitled bool) bool {
+	switch role {
+	case RoleAdmin, RoleRiskManager, RoleTrader, RoleAnalyst:
+		return CanReceiveMarketData(m, accountDataEntitled)
+	}
+	return false
+}
+
+// CanViewDownload: a download job is visible to whoever may see its account.
+func CanViewDownload(role string, m *Mapping) bool {
+	return SeesAllAccounts(role) || (m != nil && m.CanView)
+}
+
+// CanCancelDownload: risk managers and admins, or the requester while they may still see the job.
+func CanCancelDownload(role string, m *Mapping, isRequester bool) bool {
+	return SeesAllAccounts(role) || (isRequester && CanViewDownload(role, m))
+}

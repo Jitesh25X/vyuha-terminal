@@ -79,9 +79,20 @@ PUT body `[{ scope, scope_id, key, value, hard }]` → 200 with old/new (audited
 ### `GET /risk/kill` → active switches.
 
 ## 5. Research
-### `POST /data/jobs` analyst+ `{ account_id, instruments: [ids] | {index: "NIFTY 50"}, interval, from, to, include_expired: false }` → 202 `{ job_id }`
-### `GET /data/jobs/{id}` → status + progress. `POST /data/jobs/{id}/cancel`.
-### `GET /data/datasets?instrument_id=&interval=`
+### `POST /data/jobs` analyst+ `{ account_id, instrument_ids: [int] (1–500, unique), interval: "1minute"|"day", from, to?, include_expired?: false }` → 202 `{ job_id, status, total, done, estimated_minutes, from, to }`
+Starts a historical download (F-RS-1). Dates are `YYYY-MM-DD`; `to` defaults to the last finished day (IST) and is clamped to it. `total` and `done` count chunks, one broker request each; `done` is what earlier runs of the same job finished.
+- **Who:** any role, but the user must be mapped to the account with `can_view` and the account data-entitled. No exception for admins (ADR-009). An account the user can't see answers 404, like one that doesn't exist.
+- **Body:** unknown fields are ignored.
+- **One at a time:** nothing is queued, because that would mean storing the broker token. A job that isn't finished for the same account and spec is resumed under its old id, and only missing ranges are fetched. `requested_by` then becomes whoever resumed it, so that user may cancel it; the audit log keeps the earlier requesters.
+- **Stale jobs:** a job left `queued` for more than 5 minutes is stale: its start was interrupted. It is cleaned up (marked `failed`) at the next download or quant restart, and can be cancelled before that.
+- **Not yet:** other brokers than Upstox; `{index: "NIFTY 50"}` instead of ids (waits for a constituent source, M6.1); expired contracts (phase 2 of M4.1b).
+- **Errors:** 400 `BAD_REQUEST`; 403 `FORBIDDEN`; 404 `NOT_FOUND`; 409 `DOWNLOAD_ALREADY_RUNNING`, or `DOWNLOAD_JOB_FINISHED` when the job was cancelled or ended before it began; 422 `DOWNLOAD_SPEC_INVALID`, `DOWNLOAD_ACCOUNT_NOT_USABLE` (disabled, or not Upstox), `EXPIRED_NOT_SUPPORTED`, `STATIC_IP_NOT_ON_HOST`; 423 `BROKER_LOGIN_REQUIRED` (no live access token: do the daily login); 503 `QUANT_UNAVAILABLE`.
+### `GET /data/jobs?limit=50` (scoped; max 200, newest first) → `[DataJob]`. `GET /data/jobs/{id}` → `DataJob`, or 404 when the user can't see it.
+`DataJob`: `{ id, account_id, requested_by, interval, from, to, instrument_count, status: "queued"|"running"|"done"|"failed"|"cancelled", done, total, new_bars, error: "CODE: text"|null, created_at, updated_at, can_cancel }`. `requested_by` is the username of whoever started the latest run. `new_bars` counts the latest run only. Admins and risk managers see every job, others the jobs on accounts mapped to them with `can_view`.
+### `POST /data/jobs/{id}/cancel` — the requester, or risk_manager+ → 200 `DataJob`
+The download stops at its next check and keeps what it has fetched. Cancelling a cancelled job is 200. 403 when the job is visible but another's; 409 `DOWNLOAD_JOB_FINISHED` when it is done or failed.
+### `GET /data/datasets?instrument_id=&interval=&limit=200` (any signed-in user; max 1000) → `[{ instrument_id, tradingsymbol, exchange, interval, source, from, to, row_count, files }]`
+One row per instrument, interval and source, by trading symbol. `from` and `to` are the first and last bar (RFC 3339 UTC). Day bars are stamped 00:00 IST, so in UTC they fall on the previous date (18:30Z): clients convert to IST before showing a date. The list is cut at `limit` with no marker, so a full page may mean there are more. Metadata only: never file paths or hashes.
 ### `GET /strategies` / `POST /strategies` `{ name, code, params_schema, default_params }` / `GET /strategies/{id}` / `PUT /strategies/{id}/code` (new version)
 ### `POST /strategies/{id}/backtests` `{ version_id?, params, config: { from, to, interval, universe, fill_model, slippage_ticks, capital, cost_profile, seed } , sweep?: { param_grid }, walk_forward?: { train_days, test_days } }` → 202 `{ run_ids }`
 ### `GET /backtests/{run_id}` → status, metrics; `GET /backtests/{run_id}/equity`, `/trades.csv`

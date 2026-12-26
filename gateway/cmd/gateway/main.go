@@ -20,6 +20,7 @@ import (
 	"github.com/Jitesh25X/vyuha-terminal/gateway/internal/candles"
 	"github.com/Jitesh25X/vyuha-terminal/gateway/internal/config"
 	vcrypto "github.com/Jitesh25X/vyuha-terminal/gateway/internal/crypto"
+	"github.com/Jitesh25X/vyuha-terminal/gateway/internal/downloads"
 	"github.com/Jitesh25X/vyuha-terminal/gateway/internal/enginec"
 	"github.com/Jitesh25X/vyuha-terminal/gateway/internal/quantc"
 	"github.com/Jitesh25X/vyuha-terminal/gateway/internal/store"
@@ -109,14 +110,16 @@ func run() error {
 	go func() { hub.Run(hubCtx); close(hubDone) }()
 	defer func() { stopHub(); <-hubDone }()
 
+	quant := quantc.New(cfg.QuantURL)
 	mux := http.NewServeMux()
 	mux.Handle("/ws", hub)
 	mux.Handle("/", api.NewHandler(api.NewServer(version, cfg.Env, queries, authSvc, logger).
 		WithTrustedProxies(cfg.TrustedProxies).WithBrokers(brokerSvc).
 		WithMarketData(&api.MarketData{Instruments: queries, Candles: bars, Entitlement: directory}).
 		WithOptionChains(&api.OptionChains{
-			Store: queries, Entitlement: directory, Latest: hub, OI: bars, Quant: quantc.New(cfg.QuantURL),
-		}), logger))
+			Store: queries, Entitlement: directory, Latest: hub, OI: bars, Quant: quant,
+		}).
+		WithDownloads(downloads.NewService(pool, envelope, quant, logger, time.Now)), logger))
 	srv := &http.Server{
 		Addr:              cfg.HTTPAddr,
 		Handler:           mux,

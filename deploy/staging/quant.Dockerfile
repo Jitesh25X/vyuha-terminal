@@ -13,7 +13,9 @@ COPY quant/pyproject.toml quant/uv.lock ./
 RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --no-dev --no-install-project
 COPY quant/src ./src
 RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --no-dev \
-    && useradd --system --uid 10001 --no-create-home vyuha
+    && useradd --system --uid 10001 --no-create-home vyuha \
+    && install -d -o 10001 -m 0750 /var/lib/vyuha/lake
+# A new named volume mounted there takes this owner and mode, so the service can write to it.
 USER vyuha
 ENTRYPOINT ["vyuha-quant"]
 CMD ["serve"]

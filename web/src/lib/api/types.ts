@@ -155,3 +155,65 @@ export interface BrokerAccount {
   token_expires_at?: string;
   can_login: boolean;
 }
+
+// ── data downloads (openapi.yaml: DataJobRequest, DataJobStarted, DataJob, Dataset) ──
+export type DataInterval = "1minute" | "day";
+
+export interface DataJobRequest {
+  account_id: string;
+  /** 1 to 500, unique */
+  instrument_ids: number[];
+  interval: DataInterval;
+  /** YYYY-MM-DD */
+  from: string;
+  /** YYYY-MM-DD; default and latest: the last finished day (IST) */
+  to?: string;
+}
+
+export type DataJobStatus = "queued" | "running" | "done" | "failed" | "cancelled";
+
+export interface DataJobStarted {
+  job_id: string;
+  status: DataJobStatus;
+  /** chunks (one broker request each), finished ones included */
+  total: number;
+  /** chunks finished by earlier runs of this job */
+  done: number;
+  estimated_minutes: number;
+  from: string;
+  to: string;
+}
+
+export interface DataJob {
+  id: string;
+  account_id: string;
+  /** username of whoever started the latest run */
+  requested_by: string;
+  interval: string;
+  from: string;
+  to: string;
+  instrument_count: number;
+  status: DataJobStatus;
+  done: number;
+  total: number;
+  /** bars added by the latest run only */
+  new_bars: number;
+  /** "CODE: text" */
+  error: string | null;
+  created_at: string;
+  updated_at: string;
+  can_cancel: boolean;
+}
+
+export interface Dataset {
+  instrument_id: number;
+  tradingsymbol: string;
+  exchange: Instrument["exchange"];
+  interval: string;
+  source: BrokerAccount["broker"];
+  /** first and last bar, RFC 3339 UTC. A day bar is stamped 00:00 IST: convert before showing a date */
+  from: string;
+  to: string;
+  row_count: number;
+  files: number;
+}

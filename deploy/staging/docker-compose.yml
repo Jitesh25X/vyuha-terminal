@@ -147,6 +147,10 @@ services:
       QUANT_HTTP_ADDR: 127.0.0.1:8090
       RISK_FREE_RATE: ${RISK_FREE_RATE}
       RISK_FREE_RATE_AS_OF: ${RISK_FREE_RATE_AS_OF}
+      DATA_LAKE_DIR: /var/lib/vyuha/lake
+    volumes: [lakedata:/var/lib/vyuha/lake] # downloaded history; the image makes it writable by uid 10001
+    ulimits:
+      core: 0 # no core dumps: a download's child process holds the broker access token
     depends_on:
       postgres: { condition: service_healthy }
 
@@ -164,5 +168,6 @@ volumes:
   pgdata: {}
   natsdata: {}
   chdata: {}
+  lakedata: {}
   caddydata: {}
   caddyconfig: {}

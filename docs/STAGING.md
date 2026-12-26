@@ -97,6 +97,10 @@ curl -fsS https://<PUBLIC_HOST>/api/v1/health       # {"status":"ok",…}
 ```
 Sign in at `https://<PUBLIC_HOST>` (first login enrolls TOTP).
 
+Downloaded history (`DL`) goes to the `lakedata` volume (`DATA_LAKE_DIR=/var/lib/vyuha/lake`, owned by uid
+10001). It survives image updates; `docker compose down -v` deletes it. Restarting `quant` stops a running
+download: start the same job again and it fetches only what is missing.
+
 ## 8. Daily broker login (before 09:15 IST)
 The status bar shows **LOGIN KITE <id>** / **LOGIN UPSTOX <id>** for each account whose session isn't
 connected. Each opens the broker's own login and 2FA; the gateway exchanges the token from the account's

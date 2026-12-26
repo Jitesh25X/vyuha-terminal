@@ -134,7 +134,7 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.VYUHA_TOOLS_DIR }}
-          key: tools-web-${{ runner.os }}-${{ hashFiles('scripts/bootstrap.sh') }}
+          key: tools-web-py-${{ runner.os }}-${{ hashFiles('scripts/bootstrap.sh') }}
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -142,12 +142,20 @@ jobs:
             ~/.cache/go-build
           key: go-${{ runner.os }}-${{ hashFiles('gateway/go.sum') }}
           restore-keys: go-${{ runner.os }}-
-      # The e2e builds the gateway, so this job needs Go and buf as well as Node.
+      # The same cache as the quant job: same lockfile, same `uv sync`, so it doesn't matter which job saves it.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/uv
+          key: uv-${{ runner.os }}-${{ hashFiles('quant/uv.lock') }}
+      # The e2e builds the gateway and runs quant, so this job needs Go, buf and uv as well as Node.
       - run: |
           scripts/bootstrap.sh proto
           scripts/bootstrap.sh go
+          scripts/bootstrap.sh py
           scripts/bootstrap.sh web
           echo "$VYUHA_TOOLS_DIR/bin" >> "$GITHUB_PATH"
+      - working-directory: quant
+        run: uv sync --locked
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.local/share/pnpm/store

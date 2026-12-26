@@ -15,6 +15,7 @@ tags:
   - name: auth
   - name: brokers
   - name: marketdata
+  - name: data
 paths:
   /health:
     get:
@@ -370,6 +371,135 @@ paths:
           content:
             application/problem+json:
               schema: { $ref: "#/components/schemas/Problem" }
+  /data/jobs:
+    post:
+      operationId: createDataJob
+      summary: Start a historical download (F-RS-1)
+      description: |
+        Any role, but the user must be mapped to the account with can_view and the account data-entitled
+        (ADR-009: admin included). Upstox accounts only; `1minute` and `day`; one download at a time, never
+        queued. `to` is clamped to the last finished day. An unfinished job for the same account and spec is
+        resumed, so its id may be returned again and only missing ranges are fetched; `requested_by` becomes
+        whoever resumed it. A job left `queued` for more than 5 minutes is stale (its start was interrupted): it is
+        marked `failed` at the next download or quant restart, and can be cancelled before that. Unknown body fields are ignored. An account the user can't
+        see answers 404, like one that doesn't exist.
+      tags: [data]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/DataJobRequest" }
+      responses:
+        "202":
+          description: Started
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DataJobStarted" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: Another download is running (DOWNLOAD_ALREADY_RUNNING), or this one was cancelled or ended before it began (DOWNLOAD_JOB_FINISHED)
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "422":
+          description: DOWNLOAD_SPEC_INVALID, DOWNLOAD_ACCOUNT_NOT_USABLE (disabled, or not an Upstox account), EXPIRED_NOT_SUPPORTED or STATIC_IP_NOT_ON_HOST
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "423":
+          description: The account has no live access token; do the daily broker login (BROKER_LOGIN_REQUIRED)
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "503":
+          description: The quant service is unreachable or gave an unexpected answer (QUANT_UNAVAILABLE)
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+    get:
+      operationId: listDataJobs
+      summary: Download jobs on accounts the user can see, newest first
+      description: Admins and risk managers see every job; others see jobs on accounts they are mapped to with can_view.
+      tags: [data]
+      parameters:
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+      responses:
+        "200":
+          description: Jobs
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/DataJob" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /data/jobs/{id}:
+    get:
+      operationId: getDataJob
+      summary: One download job with its progress
+      tags: [data]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: Job
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DataJob" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /data/jobs/{id}/cancel:
+    post:
+      operationId: cancelDataJob
+      summary: Cancel a queued or running download
+      description: |
+        The requester, or an admin or risk manager. The download stops at its next check and keeps what it has
+        already fetched. Cancelling a cancelled job is 200.
+      tags: [data]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: The cancelled job
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DataJob" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: The job is already done or failed (DOWNLOAD_JOB_FINISHED)
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+  /data/datasets:
+    get:
+      operationId: listDatasets
+      summary: Bars in the data lake, one row per instrument, interval and source
+      description: |
+        Metadata only, for any signed-in user. Never file paths or hashes. The list is cut at `limit` with nothing
+        to say so: as many rows as `limit` may mean there are more.
+      tags: [data]
+      parameters:
+        - { name: instrument_id, in: query, required: false, schema: { type: integer, format: int64, minimum: 1 } }
+        - { name: interval, in: query, required: false, schema: { type: string, enum: [1minute, day] } }
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 1000, default: 200 } }
+      responses:
+        "200":
+          description: Datasets, by trading symbol
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Dataset" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
 components:
   parameters:
     RefreshCookie:
@@ -382,6 +512,11 @@ components:
       description: "vyuha_rt refresh cookie (HttpOnly; Secure; SameSite=Strict; Path=/api/v1/auth)"
       schema: { type: string }
   responses:
+    BadRequest:
+      description: Malformed request (BAD_REQUEST)
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
     BrokerLoginRedirect:
       description: Back to the terminal with the outcome (never carries tokens)
       headers:
@@ -650,6 +785,67 @@ components:
       required: [url]
       properties:
         url: { type: string, format: uri }
+    DataJobRequest:
+      type: object
+      required: [account_id, instrument_ids, interval, from]
+      properties:
+        account_id: { type: string, format: uuid }
+        instrument_ids:
+          type: array
+          minItems: 1
+          maxItems: 500
+          uniqueItems: true
+          items: { type: integer, format: int64, minimum: 1 }
+        interval: { type: string, enum: [1minute, day] }
+        from: { type: string, format: date }
+        to: { type: string, format: date, description: "Default and latest: the last finished day (IST)" }
+        include_expired: { type: boolean, default: false, description: "Expired contracts: true is refused with EXPIRED_NOT_SUPPORTED for now" }
+    DataJobStarted:
+      type: object
+      required: [job_id, status, total, done, estimated_minutes, from, to]
+      properties:
+        job_id: { type: string, format: uuid }
+        status: { $ref: "#/components/schemas/DataJobStatus" }
+        total: { type: integer, description: "Chunks in the job, finished ones included" }
+        done: { type: integer, description: "Chunks finished by earlier runs of this job" }
+        estimated_minutes: { type: number, format: double }
+        from: { type: string, format: date }
+        to: { type: string, format: date }
+    DataJobStatus:
+      type: string
+      enum: [queued, running, done, failed, cancelled]
+    DataJob:
+      type: object
+      required: [id, account_id, requested_by, interval, from, to, instrument_count, status, done, total, new_bars, error, created_at, updated_at, can_cancel]
+      properties:
+        id: { type: string, format: uuid }
+        account_id: { type: string, format: uuid }
+        requested_by: { type: string, description: "Username of whoever started the latest run" }
+        interval: { type: string }
+        from: { type: string, format: date }
+        to: { type: string, format: date }
+        instrument_count: { type: integer }
+        status: { $ref: "#/components/schemas/DataJobStatus" }
+        done: { type: integer, description: "Chunks finished" }
+        total: { type: integer, description: "Chunks in the job" }
+        new_bars: { type: integer, format: int64, description: "Bars added by the latest run only" }
+        error: { type: string, nullable: true, description: "CODE: text, or null" }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        can_cancel: { type: boolean, description: "This user may cancel it, and it isn't finished" }
+    Dataset:
+      type: object
+      required: [instrument_id, tradingsymbol, exchange, interval, source, from, to, row_count, files]
+      properties:
+        instrument_id: { type: integer, format: int64 }
+        tradingsymbol: { type: string }
+        exchange: { type: string, enum: [NSE, BSE, NFO, BFO] }
+        interval: { type: string }
+        source: { type: string, enum: [zerodha, upstox, sim] }
+        from: { type: string, format: date-time, description: "First bar. A day bar is stamped 00:00 IST, so in UTC it falls on the previous date (18:30Z): convert to IST before showing a date" }
+        to: { type: string, format: date-time, description: "Last bar, stamped like from" }
+        row_count: { type: integer, format: int64 }
+        files: { type: integer, format: int64 }
     Problem:
       type: object
       description: RFC 9457 problem details.

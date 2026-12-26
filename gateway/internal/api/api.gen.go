@@ -84,6 +84,96 @@ func (e CheckStatus) Valid() bool {
 	}
 }
 
+// Defines values for DataJobRequestInterval.
+const (
+	DataJobRequestIntervalDay      DataJobRequestInterval = "day"
+	DataJobRequestIntervalN1minute DataJobRequestInterval = "1minute"
+)
+
+// Valid indicates whether the value is a known member of the DataJobRequestInterval enum.
+func (e DataJobRequestInterval) Valid() bool {
+	switch e {
+	case DataJobRequestIntervalDay:
+		return true
+	case DataJobRequestIntervalN1minute:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for DataJobStatus.
+const (
+	DataJobStatusCancelled DataJobStatus = "cancelled"
+	DataJobStatusDone      DataJobStatus = "done"
+	DataJobStatusFailed    DataJobStatus = "failed"
+	DataJobStatusQueued    DataJobStatus = "queued"
+	DataJobStatusRunning   DataJobStatus = "running"
+)
+
+// Valid indicates whether the value is a known member of the DataJobStatus enum.
+func (e DataJobStatus) Valid() bool {
+	switch e {
+	case DataJobStatusCancelled:
+		return true
+	case DataJobStatusDone:
+		return true
+	case DataJobStatusFailed:
+		return true
+	case DataJobStatusQueued:
+		return true
+	case DataJobStatusRunning:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for DatasetExchange.
+const (
+	DatasetExchangeBFO DatasetExchange = "BFO"
+	DatasetExchangeBSE DatasetExchange = "BSE"
+	DatasetExchangeNFO DatasetExchange = "NFO"
+	DatasetExchangeNSE DatasetExchange = "NSE"
+)
+
+// Valid indicates whether the value is a known member of the DatasetExchange enum.
+func (e DatasetExchange) Valid() bool {
+	switch e {
+	case DatasetExchangeBFO:
+		return true
+	case DatasetExchangeBSE:
+		return true
+	case DatasetExchangeNFO:
+		return true
+	case DatasetExchangeNSE:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for DatasetSource.
+const (
+	DatasetSourceSim     DatasetSource = "sim"
+	DatasetSourceUpstox  DatasetSource = "upstox"
+	DatasetSourceZerodha DatasetSource = "zerodha"
+)
+
+// Valid indicates whether the value is a known member of the DatasetSource enum.
+func (e DatasetSource) Valid() bool {
+	switch e {
+	case DatasetSourceSim:
+		return true
+	case DatasetSourceUpstox:
+		return true
+	case DatasetSourceZerodha:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for HealthEnv.
 const (
 	HealthEnvDev     HealthEnv = "dev"
@@ -291,6 +381,24 @@ func (e UserRole) Valid() bool {
 	}
 }
 
+// Defines values for ListDatasetsParamsInterval.
+const (
+	ListDatasetsParamsIntervalDay      ListDatasetsParamsInterval = "day"
+	ListDatasetsParamsIntervalN1minute ListDatasetsParamsInterval = "1minute"
+)
+
+// Valid indicates whether the value is a known member of the ListDatasetsParamsInterval enum.
+func (e ListDatasetsParamsInterval) Valid() bool {
+	switch e {
+	case ListDatasetsParamsIntervalDay:
+		return true
+	case ListDatasetsParamsIntervalN1minute:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for SearchInstrumentsParamsSegment.
 const (
 	SearchInstrumentsParamsSegmentBFO SearchInstrumentsParamsSegment = "BFO"
@@ -414,6 +522,94 @@ type Constituent struct {
 	// Weight Index weight, percent
 	Weight *float64 `json:"weight,omitempty"`
 }
+
+// DataJob defines model for DataJob.
+type DataJob struct {
+	AccountId openapi_types.UUID `json:"account_id"`
+
+	// CanCancel This user may cancel it, and it isn't finished
+	CanCancel bool      `json:"can_cancel"`
+	CreatedAt time.Time `json:"created_at"`
+
+	// Done Chunks finished
+	Done int `json:"done"`
+
+	// Error CODE: text, or null
+	Error           *string            `json:"error"`
+	From            openapi_types.Date `json:"from"`
+	Id              openapi_types.UUID `json:"id"`
+	InstrumentCount int                `json:"instrument_count"`
+	Interval        string             `json:"interval"`
+
+	// NewBars Bars added by the latest run only
+	NewBars int64 `json:"new_bars"`
+
+	// RequestedBy Username of whoever started the latest run
+	RequestedBy string             `json:"requested_by"`
+	Status      DataJobStatus      `json:"status"`
+	To          openapi_types.Date `json:"to"`
+
+	// Total Chunks in the job
+	Total     int       `json:"total"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// DataJobRequest defines model for DataJobRequest.
+type DataJobRequest struct {
+	AccountId openapi_types.UUID `json:"account_id"`
+	From      openapi_types.Date `json:"from"`
+
+	// IncludeExpired Expired contracts: true is refused with EXPIRED_NOT_SUPPORTED for now
+	IncludeExpired *bool                  `json:"include_expired,omitempty"`
+	InstrumentIds  []int64                `json:"instrument_ids"`
+	Interval       DataJobRequestInterval `json:"interval"`
+
+	// To Default and latest: the last finished day (IST)
+	To *openapi_types.Date `json:"to,omitempty"`
+}
+
+// DataJobRequestInterval defines model for DataJobRequest.Interval.
+type DataJobRequestInterval string
+
+// DataJobStarted defines model for DataJobStarted.
+type DataJobStarted struct {
+	// Done Chunks finished by earlier runs of this job
+	Done             int                `json:"done"`
+	EstimatedMinutes float64            `json:"estimated_minutes"`
+	From             openapi_types.Date `json:"from"`
+	JobId            openapi_types.UUID `json:"job_id"`
+	Status           DataJobStatus      `json:"status"`
+	To               openapi_types.Date `json:"to"`
+
+	// Total Chunks in the job, finished ones included
+	Total int `json:"total"`
+}
+
+// DataJobStatus defines model for DataJobStatus.
+type DataJobStatus string
+
+// Dataset defines model for Dataset.
+type Dataset struct {
+	Exchange DatasetExchange `json:"exchange"`
+	Files    int64           `json:"files"`
+
+	// From First bar. A day bar is stamped 00:00 IST, so in UTC it falls on the previous date (18:30Z): convert to IST before showing a date
+	From         time.Time     `json:"from"`
+	InstrumentId int64         `json:"instrument_id"`
+	Interval     string        `json:"interval"`
+	RowCount     int64         `json:"row_count"`
+	Source       DatasetSource `json:"source"`
+
+	// To Last bar, stamped like from
+	To            time.Time `json:"to"`
+	Tradingsymbol string    `json:"tradingsymbol"`
+}
+
+// DatasetExchange defines model for Dataset.Exchange.
+type DatasetExchange string
+
+// DatasetSource defines model for Dataset.Source.
+type DatasetSource string
 
 // Health defines model for Health.
 type Health struct {
@@ -651,6 +847,9 @@ type UserRole string
 // RefreshCookie defines model for RefreshCookie.
 type RefreshCookie = string
 
+// BadRequest RFC 9457 problem details.
+type BadRequest = Problem
+
 // Conflict RFC 9457 problem details.
 type Conflict = Problem
 
@@ -694,6 +893,21 @@ type BrokerCallbackZerodhaParams struct {
 	Status       *string `form:"status,omitempty" json:"status,omitempty"`
 	Action       *string `form:"action,omitempty" json:"action,omitempty"`
 	State        *string `form:"state,omitempty" json:"state,omitempty"`
+}
+
+// ListDatasetsParams defines parameters for ListDatasets.
+type ListDatasetsParams struct {
+	InstrumentId *int64                      `form:"instrument_id,omitempty" json:"instrument_id,omitempty"`
+	Interval     *ListDatasetsParamsInterval `form:"interval,omitempty" json:"interval,omitempty"`
+	Limit        *int                        `form:"limit,omitempty" json:"limit,omitempty"`
+}
+
+// ListDatasetsParamsInterval defines parameters for ListDatasets.
+type ListDatasetsParamsInterval string
+
+// ListDataJobsParams defines parameters for ListDataJobs.
+type ListDataJobsParams struct {
+	Limit *int `form:"limit,omitempty" json:"limit,omitempty"`
 }
 
 // SearchInstrumentsParams defines parameters for SearchInstruments.
@@ -740,6 +954,9 @@ type ConfirmMfaEnrollJSONRequestBody = MfaRequest
 // ReauthJSONRequestBody defines body for Reauth for application/json ContentType.
 type ReauthJSONRequestBody = ReauthRequest
 
+// CreateDataJobJSONRequestBody defines body for CreateDataJob for application/json ContentType.
+type CreateDataJobJSONRequestBody = DataJobRequest
+
 // ServerInterface represents all server handlers.
 type ServerInterface interface {
 	// Login Password step; returns an mfa_token for the TOTP step
@@ -775,6 +992,21 @@ type ServerInterface interface {
 	// GetBrokerLoginUrl Daily broker login URL (Kite Connect login / Upstox OAuth dialog)
 	// (GET /brokers/{account_id}/login-url)
 	GetBrokerLoginUrl(w http.ResponseWriter, r *http.Request, accountId openapi_types.UUID)
+	// ListDatasets Bars in the data lake, one row per instrument, interval and source
+	// (GET /data/datasets)
+	ListDatasets(w http.ResponseWriter, r *http.Request, params ListDatasetsParams)
+	// ListDataJobs Download jobs on accounts the user can see, newest first
+	// (GET /data/jobs)
+	ListDataJobs(w http.ResponseWriter, r *http.Request, params ListDataJobsParams)
+	// CreateDataJob Start a historical download (F-RS-1)
+	// (POST /data/jobs)
+	CreateDataJob(w http.ResponseWriter, r *http.Request)
+	// GetDataJob One download job with its progress
+	// (GET /data/jobs/{id})
+	GetDataJob(w http.ResponseWriter, r *http.Request, id openapi_types.UUID)
+	// CancelDataJob Cancel a queued or running download
+	// (POST /data/jobs/{id}/cancel)
+	CancelDataJob(w http.ResponseWriter, r *http.Request, id openapi_types.UUID)
 	// GetHealth Gateway health with dependency checks
 	// (GET /health)
 	GetHealth(w http.ResponseWriter, r *http.Request)
@@ -1096,6 +1328,164 @@ func (siw *ServerInterfaceWrapper) GetBrokerLoginUrl(w http.ResponseWriter, r *h
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.GetBrokerLoginUrl(w, r, accountId)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// ListDatasets operation middleware
+func (siw *ServerInterfaceWrapper) ListDatasets(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params ListDatasetsParams
+
+	// ------------- Optional query parameter "instrument_id" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "instrument_id", r.URL.Query(), &params.InstrumentId, runtime.BindQueryParameterOptions{Type: "integer", Format: "int64"})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "instrument_id"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "instrument_id", Err: err})
+		}
+		return
+	}
+
+	// ------------- Optional query parameter "interval" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "interval", r.URL.Query(), &params.Interval, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "interval"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "interval", Err: err})
+		}
+		return
+	}
+
+	// ------------- Optional query parameter "limit" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "limit", r.URL.Query(), &params.Limit, runtime.BindQueryParameterOptions{Type: "integer", Format: ""})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "limit"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "limit", Err: err})
+		}
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.ListDatasets(w, r, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// ListDataJobs operation middleware
+func (siw *ServerInterfaceWrapper) ListDataJobs(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params ListDataJobsParams
+
+	// ------------- Optional query parameter "limit" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "limit", r.URL.Query(), &params.Limit, runtime.BindQueryParameterOptions{Type: "integer", Format: ""})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "limit"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "limit", Err: err})
+		}
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.ListDataJobs(w, r, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// CreateDataJob operation middleware
+func (siw *ServerInterfaceWrapper) CreateDataJob(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.CreateDataJob(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetDataJob operation middleware
+func (siw *ServerInterfaceWrapper) GetDataJob(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "id" -------------
+	var id openapi_types.UUID
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", r.PathValue("id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "uuid", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetDataJob(w, r, id)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// CancelDataJob operation middleware
+func (siw *ServerInterfaceWrapper) CancelDataJob(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "id" -------------
+	var id openapi_types.UUID
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", r.PathValue("id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "uuid", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.CancelDataJob(w, r, id)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -1521,9 +1911,16 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/indices/{id}/constituents", wrapper.GetIndexConstituents)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/optionchain/{underlying_id}", wrapper.GetOptionChain)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/marketdata/candles", wrapper.GetCandles)
+	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/data/jobs", wrapper.ListDataJobs)
+	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/data/jobs", wrapper.CreateDataJob)
+	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/data/jobs/{id}", wrapper.GetDataJob)
+	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/data/jobs/{id}/cancel", wrapper.CancelDataJob)
+	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/data/datasets", wrapper.ListDatasets)
 
 	return m
 }
+
+type BadRequestApplicationProblemPlusJSONResponse Problem
 
 type BrokerLoginRedirectResponseHeaders struct {
 	Location *string
@@ -2247,6 +2644,442 @@ func (response GetBrokerLoginUrl409ApplicationProblemPlusJSONResponse) VisitGetB
 	return err
 }
 
+type ListDatasetsRequestObject struct {
+	Params ListDatasetsParams
+}
+
+type ListDatasetsResponseObject interface {
+	VisitListDatasetsResponse(w http.ResponseWriter) error
+}
+
+type ListDatasets200JSONResponse []Dataset
+
+func (response ListDatasets200JSONResponse) VisitListDatasetsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ListDatasets400ApplicationProblemPlusJSONResponse struct {
+	BadRequestApplicationProblemPlusJSONResponse
+}
+
+func (response ListDatasets400ApplicationProblemPlusJSONResponse) VisitListDatasetsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(400)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ListDatasets401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response ListDatasets401ApplicationProblemPlusJSONResponse) VisitListDatasetsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ListDatasets403ApplicationProblemPlusJSONResponse struct {
+	ForbiddenApplicationProblemPlusJSONResponse
+}
+
+func (response ListDatasets403ApplicationProblemPlusJSONResponse) VisitListDatasetsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(403)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ListDataJobsRequestObject struct {
+	Params ListDataJobsParams
+}
+
+type ListDataJobsResponseObject interface {
+	VisitListDataJobsResponse(w http.ResponseWriter) error
+}
+
+type ListDataJobs200JSONResponse []DataJob
+
+func (response ListDataJobs200JSONResponse) VisitListDataJobsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ListDataJobs400ApplicationProblemPlusJSONResponse struct {
+	BadRequestApplicationProblemPlusJSONResponse
+}
+
+func (response ListDataJobs400ApplicationProblemPlusJSONResponse) VisitListDataJobsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(400)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ListDataJobs401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response ListDataJobs401ApplicationProblemPlusJSONResponse) VisitListDataJobsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ListDataJobs403ApplicationProblemPlusJSONResponse struct {
+	ForbiddenApplicationProblemPlusJSONResponse
+}
+
+func (response ListDataJobs403ApplicationProblemPlusJSONResponse) VisitListDataJobsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(403)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type CreateDataJobRequestObject struct {
+	Body *CreateDataJobJSONRequestBody
+}
+
+type CreateDataJobResponseObject interface {
+	VisitCreateDataJobResponse(w http.ResponseWriter) error
+}
+
+type CreateDataJob202JSONResponse DataJobStarted
+
+func (response CreateDataJob202JSONResponse) VisitCreateDataJobResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(202)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type CreateDataJob400ApplicationProblemPlusJSONResponse struct {
+	BadRequestApplicationProblemPlusJSONResponse
+}
+
+func (response CreateDataJob400ApplicationProblemPlusJSONResponse) VisitCreateDataJobResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(400)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type CreateDataJob401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response CreateDataJob401ApplicationProblemPlusJSONResponse) VisitCreateDataJobResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type CreateDataJob403ApplicationProblemPlusJSONResponse struct {
+	ForbiddenApplicationProblemPlusJSONResponse
+}
+
+func (response CreateDataJob403ApplicationProblemPlusJSONResponse) VisitCreateDataJobResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(403)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type CreateDataJob404ApplicationProblemPlusJSONResponse struct {
+	NotFoundApplicationProblemPlusJSONResponse
+}
+
+func (response CreateDataJob404ApplicationProblemPlusJSONResponse) VisitCreateDataJobResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(404)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type CreateDataJob409ApplicationProblemPlusJSONResponse Problem
+
+func (response CreateDataJob409ApplicationProblemPlusJSONResponse) VisitCreateDataJobResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(409)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type CreateDataJob422ApplicationProblemPlusJSONResponse Problem
+
+func (response CreateDataJob422ApplicationProblemPlusJSONResponse) VisitCreateDataJobResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(422)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type CreateDataJob423ApplicationProblemPlusJSONResponse Problem
+
+func (response CreateDataJob423ApplicationProblemPlusJSONResponse) VisitCreateDataJobResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(423)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type CreateDataJob503ApplicationProblemPlusJSONResponse Problem
+
+func (response CreateDataJob503ApplicationProblemPlusJSONResponse) VisitCreateDataJobResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(503)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetDataJobRequestObject struct {
+	Id openapi_types.UUID `json:"id"`
+}
+
+type GetDataJobResponseObject interface {
+	VisitGetDataJobResponse(w http.ResponseWriter) error
+}
+
+type GetDataJob200JSONResponse DataJob
+
+func (response GetDataJob200JSONResponse) VisitGetDataJobResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetDataJob401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response GetDataJob401ApplicationProblemPlusJSONResponse) VisitGetDataJobResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetDataJob403ApplicationProblemPlusJSONResponse struct {
+	ForbiddenApplicationProblemPlusJSONResponse
+}
+
+func (response GetDataJob403ApplicationProblemPlusJSONResponse) VisitGetDataJobResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(403)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetDataJob404ApplicationProblemPlusJSONResponse struct {
+	NotFoundApplicationProblemPlusJSONResponse
+}
+
+func (response GetDataJob404ApplicationProblemPlusJSONResponse) VisitGetDataJobResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(404)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type CancelDataJobRequestObject struct {
+	Id openapi_types.UUID `json:"id"`
+}
+
+type CancelDataJobResponseObject interface {
+	VisitCancelDataJobResponse(w http.ResponseWriter) error
+}
+
+type CancelDataJob200JSONResponse DataJob
+
+func (response CancelDataJob200JSONResponse) VisitCancelDataJobResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type CancelDataJob401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response CancelDataJob401ApplicationProblemPlusJSONResponse) VisitCancelDataJobResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type CancelDataJob403ApplicationProblemPlusJSONResponse struct {
+	ForbiddenApplicationProblemPlusJSONResponse
+}
+
+func (response CancelDataJob403ApplicationProblemPlusJSONResponse) VisitCancelDataJobResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(403)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type CancelDataJob404ApplicationProblemPlusJSONResponse struct {
+	NotFoundApplicationProblemPlusJSONResponse
+}
+
+func (response CancelDataJob404ApplicationProblemPlusJSONResponse) VisitCancelDataJobResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(404)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type CancelDataJob409ApplicationProblemPlusJSONResponse Problem
+
+func (response CancelDataJob409ApplicationProblemPlusJSONResponse) VisitCancelDataJobResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(409)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type GetHealthRequestObject struct {
 }
 
@@ -2654,6 +3487,21 @@ type StrictServerInterface interface {
 	// GetBrokerLoginUrl Daily broker login URL (Kite Connect login / Upstox OAuth dialog)
 	// (GET /brokers/{account_id}/login-url)
 	GetBrokerLoginUrl(ctx context.Context, request GetBrokerLoginUrlRequestObject) (GetBrokerLoginUrlResponseObject, error)
+	// ListDatasets Bars in the data lake, one row per instrument, interval and source
+	// (GET /data/datasets)
+	ListDatasets(ctx context.Context, request ListDatasetsRequestObject) (ListDatasetsResponseObject, error)
+	// ListDataJobs Download jobs on accounts the user can see, newest first
+	// (GET /data/jobs)
+	ListDataJobs(ctx context.Context, request ListDataJobsRequestObject) (ListDataJobsResponseObject, error)
+	// CreateDataJob Start a historical download (F-RS-1)
+	// (POST /data/jobs)
+	CreateDataJob(ctx context.Context, request CreateDataJobRequestObject) (CreateDataJobResponseObject, error)
+	// GetDataJob One download job with its progress
+	// (GET /data/jobs/{id})
+	GetDataJob(ctx context.Context, request GetDataJobRequestObject) (GetDataJobResponseObject, error)
+	// CancelDataJob Cancel a queued or running download
+	// (POST /data/jobs/{id}/cancel)
+	CancelDataJob(ctx context.Context, request CancelDataJobRequestObject) (CancelDataJobResponseObject, error)
 	// GetHealth Gateway health with dependency checks
 	// (GET /health)
 	GetHealth(ctx context.Context, request GetHealthRequestObject) (GetHealthResponseObject, error)
@@ -3018,6 +3866,141 @@ func (sh *strictHandler) GetBrokerLoginUrl(w http.ResponseWriter, r *http.Reques
 		sh.options.ResponseErrorHandlerFunc(w, r, err)
 	} else if validResponse, ok := response.(GetBrokerLoginUrlResponseObject); ok {
 		if err := validResponse.VisitGetBrokerLoginUrlResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// ListDatasets operation middleware
+func (sh *strictHandler) ListDatasets(w http.ResponseWriter, r *http.Request, params ListDatasetsParams) {
+	var request ListDatasetsRequestObject
+
+	request.Params = params
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
+		return sh.ssi.ListDatasets(ctx, request.(ListDatasetsRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "ListDatasets")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(ListDatasetsResponseObject); ok {
+		if err := validResponse.VisitListDatasetsResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// ListDataJobs operation middleware
+func (sh *strictHandler) ListDataJobs(w http.ResponseWriter, r *http.Request, params ListDataJobsParams) {
+	var request ListDataJobsRequestObject
+
+	request.Params = params
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
+		return sh.ssi.ListDataJobs(ctx, request.(ListDataJobsRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "ListDataJobs")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(ListDataJobsResponseObject); ok {
+		if err := validResponse.VisitListDataJobsResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// CreateDataJob operation middleware
+func (sh *strictHandler) CreateDataJob(w http.ResponseWriter, r *http.Request) {
+	var request CreateDataJobRequestObject
+
+	var body CreateDataJobJSONRequestBody
+	if err := runtime.BindJSONBody(r, &body); err != nil {
+		sh.options.RequestErrorHandlerFunc(w, r, fmt.Errorf("can't decode JSON body: %w", err))
+		return
+	}
+	request.Body = &body
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
+		return sh.ssi.CreateDataJob(ctx, request.(CreateDataJobRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "CreateDataJob")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(CreateDataJobResponseObject); ok {
+		if err := validResponse.VisitCreateDataJobResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// GetDataJob operation middleware
+func (sh *strictHandler) GetDataJob(w http.ResponseWriter, r *http.Request, id openapi_types.UUID) {
+	var request GetDataJobRequestObject
+
+	request.Id = id
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
+		return sh.ssi.GetDataJob(ctx, request.(GetDataJobRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "GetDataJob")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(GetDataJobResponseObject); ok {
+		if err := validResponse.VisitGetDataJobResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// CancelDataJob operation middleware
+func (sh *strictHandler) CancelDataJob(w http.ResponseWriter, r *http.Request, id openapi_types.UUID) {
+	var request CancelDataJobRequestObject
+
+	request.Id = id
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
+		return sh.ssi.CancelDataJob(ctx, request.(CancelDataJobRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "CancelDataJob")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(CancelDataJobResponseObject); ok {
+		if err := validResponse.VisitCancelDataJobResponse(w); err != nil {
 			sh.options.ResponseErrorHandlerFunc(w, r, err)
 		}
 	} else if response != nil {

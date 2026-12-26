@@ -49,6 +49,7 @@ class FakeUpstox(ThreadingHTTPServer):
         self.requests: list[str] = []
         self.times: deque[float] = deque()
         self.http_429 = 0
+        self.retry_after: int | None = None  # sent with every 429
         self.expire_after: int | None = None
         self.corrupt_first: int = 0  # this many replies carry corrupt_row
         self.corrupt_row: list[Any] = ["garbage"]
@@ -75,6 +76,8 @@ class _Handler(BaseHTTPRequestHandler):
         data = json.dumps(body).encode()
         self.send_response(status)
         self.send_header("Content-Length", str(len(data)))
+        if status == 429 and self.server.retry_after is not None:
+            self.send_header("Retry-After", str(self.server.retry_after))
         self.end_headers()
         self.wfile.write(data)
 

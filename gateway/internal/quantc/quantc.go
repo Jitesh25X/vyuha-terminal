@@ -99,13 +99,14 @@ type ChainResult struct {
 
 // Client calls quant over loopback HTTP.
 type Client struct {
-	base string
-	hc   *http.Client
+	base     string
+	hc       *http.Client
+	download *http.Client // loopback only: carries an access token (download.go)
 }
 
 // New returns a client for baseURL (config QUANT_URL).
 func New(baseURL string) *Client {
-	return &Client{base: baseURL, hc: &http.Client{Timeout: Timeout}}
+	return &Client{base: baseURL, hc: &http.Client{Timeout: Timeout}, download: newDownloadClient()}
 }
 
 // OptionChain computes IV, Greeks, PCR and max pain for one expiry.

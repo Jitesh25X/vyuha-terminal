@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Playwright e2e (Chromium) against a throwaway gateway + Postgres database.
-# Never touches the dev database or .env: a fresh database, an ephemeral JWT key and master key in a
-# temp dir, and a gateway on its own port. No broker is involved (invariant 3).
+# Playwright e2e (Chromium) against a throwaway gateway, quant service + Postgres database.
+# Never touches the dev database or .env: a fresh database, an ephemeral JWT key, master key and data lake in a
+# temp dir, and services on their own ports. No broker is involved (invariant 3): downloads go to
+# gateway/cmd/fakeupstox with a made-up token. Needs uv (make bootstrap C=py) as well as the web and Go toolchains.
 #   scripts/e2e.sh [playwright args…]      (via `make e2e`; needs `make up`)
 set -euo pipefail
 
@@ -11,20 +12,34 @@ pg_base="${VYUHA_E2E_POSTGRES:-postgres://vyuha:vyuha@localhost:5432}"
 gw_addr="127.0.0.1:${VYUHA_E2E_GATEWAY_PORT:-18080}"
 web_port="${VYUHA_WEB_PORT:-5174}"
 feed_addr="127.0.0.1:${VYUHA_E2E_FAKEFEED_PORT:-18091}"
+upstox_addr="127.0.0.1:${VYUHA_E2E_FAKEUPSTOX_PORT:-18092}"
+quant_addr="127.0.0.1:${VYUHA_E2E_QUANT_PORT:-18093}"
 
 if ! "${compose[@]}" ps --status running -q postgres 2>/dev/null | grep -q .; then
   echo "✖ e2e: postgres is not running (make up)" >&2
   exit 1
 fi
+# A port someone else holds would have the tests talk to their service, not ours.
+for addr in "$gw_addr" "$feed_addr" "$upstox_addr" "$quant_addr"; do
+  if (exec 3<>"/dev/tcp/${addr%:*}/${addr##*:}") 2>/dev/null; then
+    echo "✖ e2e: $addr is in use (another e2e run? VYUHA_E2E_*_PORT picks other ports)" >&2
+    exit 1
+  fi
+done
+command -v uv >/dev/null || { echo "✖ e2e: uv not found (make bootstrap C=py)" >&2; exit 1; }
 
 db="vyuha_e2e_$$"
 tmp="$(mktemp -d)"
 gw_pid=""
+quant_pid=""
 feed_pid=""
+upstox_pid=""
 psql_admin() { "${compose[@]}" exec -T postgres psql -U vyuha -d postgres -qc "$1" >/dev/null; }
 cleanup() {
-  if [ -n "$gw_pid" ]; then kill "$gw_pid" 2>/dev/null || true; wait "$gw_pid" 2>/dev/null || true; fi
-  if [ -n "$feed_pid" ]; then kill "$feed_pid" 2>/dev/null || true; wait "$feed_pid" 2>/dev/null || true; fi
+  # In this order: quant stops its running download, if any, before the fake broker and the database go.
+  for pid in "$gw_pid" "$quant_pid" "$upstox_pid" "$feed_pid"; do
+    if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
+  done
   psql_admin "DROP DATABASE IF EXISTS \"$db\" WITH (FORCE)" || true
   rm -rf "$tmp"
 }
@@ -42,6 +57,8 @@ cd "$root/gateway"
 go build -o "$tmp/gateway" ./cmd/gateway
 go build -o "$tmp/vyuhactl" ./cmd/vyuhactl
 go build -o "$tmp/fakefeed" ./cmd/fakefeed # perf test data source (speaks the /ws protocol)
+go build -o "$tmp/fakeupstox" ./cmd/fakeupstox # Upstox's historical candles, for the downloads
+go build -o "$tmp/e2etoken" ./cmd/e2etoken # seals a made-up access token; refuses any other database
 "$tmp/fakefeed" -addr "$feed_addr" -hz 4 >"$tmp/fakefeed.log" 2>&1 &
 feed_pid=$!
 "$tmp/vyuhactl" migrate up >/dev/null
@@ -72,29 +89,58 @@ printf 'e2e-kite-key\ne2e-kite-secret\n' | VYUHA_MASTER_KEY="$(sed -n 's/^VYUHA_
   FROM (VALUES (1, 24200, 'CE'), (2, 24200, 'PE'), (3, 24300, 'CE'), (4, 24300, 'PE'), (5, 24400, 'CE'), (6, 24400, 'PE')) AS v(n, k, ot);
   INSERT INTO instrument (id, exchange, segment, symbol, tradingsymbol, underlying_id, expiry, tick_size, lot_size, valid_from, kite_token) VALUES
     (1210, 'NFO', 'FUT', 'NIFTY', 'NIFTYE2EFUT', 1100, CURRENT_DATE + 7, 0.10, 75, '2026-01-01', 900010)" >/dev/null
+# Downloads: e2e_dl, an analyst (the least role that may), can view (not trade) a data-entitled Upstox account whose
+# daily login is done. e2e_dlui, a trader, is mapped the same way for the DL panel's own test. Nobody else is mapped
+# to it, so the other tests stay unentitled.
+printf '%s\n' "$password" | "$tmp/vyuhactl" user create -username e2e_dl -display-name "E2E dl" -role analyst >/dev/null
+printf '%s\n' "$password" | "$tmp/vyuhactl" user create -username e2e_dlui -display-name "E2E dlui" -role trader >/dev/null
+printf 'e2e-upstox-key\ne2e-upstox-secret\n' | VYUHA_MASTER_KEY="$(sed -n 's/^VYUHA_MASTER_KEY=//p' "$tmp/env")" \
+  "$tmp/vyuhactl" account create -broker upstox -client-code E2EUP1 -holder "E2E Desk" -static-ip 127.0.0.1 -data-entitled >/dev/null
+"$tmp/vyuhactl" account map -account upstox:E2EUP1 -user e2e_dl >/dev/null
+"$tmp/vyuhactl" account map -account upstox:E2EUP1 -user e2e_dlui >/dev/null
+dummy_token="$(VYUHA_MASTER_KEY="$(sed -n 's/^VYUHA_MASTER_KEY=//p' "$tmp/env")" "$tmp/e2etoken" -client-code E2EUP1)"
+# One old holiday, as in quant/tests: the calendar reaches back far enough, and every weekday is a session, which is
+# what the fake serves. The real calendar would call the fake's bars on a holiday bad data.
+"${compose[@]}" exec -T postgres psql -U vyuha -d "$db" -qc "INSERT INTO exchange_holiday (exchange, day) VALUES ('NSE', '2015-01-26')" >/dev/null
 
+"$tmp/fakeupstox" -addr "$upstox_addr" <<<"$dummy_token" >"$tmp/fakeupstox.log" 2>&1 &
+upstox_pid=$!
+# The venv's own python, not `uv run`: $! must be the service, so cleanup stops it and nothing is left behind.
+quant_py="$(cd "$root/quant" && uv run --frozen python -c 'import sys; print(sys.executable)')"
+QUANT_HTTP_ADDR="$quant_addr" DATA_LAKE_DIR="$tmp/lake" UPSTOX_API_BASE="http://$upstox_addr" DOWNLOAD_PACE_S=0.01 \
+  "$quant_py" -m vyuha_quant.cli serve >"$tmp/quant.log" 2>&1 &
+quant_pid=$!
+
+# LOG_LEVEL=debug: the downloads test looks for its token in everything the gateway can log.
 VYUHA_MASTER_KEY="$(sed -n 's/^VYUHA_MASTER_KEY=//p' "$tmp/env")" \
-  JWT_SIGNING_KEY_PATH="$tmp/jwt.pem" GATEWAY_HTTP_ADDR="$gw_addr" LOG_LEVEL=warn OTEL_EXPORTER_OTLP_ENDPOINT= \
+  JWT_SIGNING_KEY_PATH="$tmp/jwt.pem" GATEWAY_HTTP_ADDR="$gw_addr" QUANT_URL="http://$quant_addr" LOG_LEVEL=debug OTEL_EXPORTER_OTLP_ENDPOINT= \
   "$tmp/gateway" >"$tmp/gateway.log" 2>&1 &
 gw_pid=$!
-for _ in $(seq 50); do
-  curl -fs "http://$gw_addr/api/v1/health" >/dev/null && break
-  kill -0 "$gw_pid" 2>/dev/null || break
-  sleep 0.2
-done
-if ! curl -fs "http://$gw_addr/api/v1/health" >/dev/null; then
-  echo "✖ e2e: gateway did not become healthy" >&2
-  cat "$tmp/gateway.log" >&2
+wait_healthy() { # $1 name (its log is $tmp/$1.log), $2 pid, $3 URL
+  for _ in $(seq 100); do
+    kill -0 "$2" 2>/dev/null || break
+    curl -fs "$3" >/dev/null && return
+    sleep 0.2
+  done
+  echo "✖ e2e: $1 did not become healthy" >&2
+  cat "$tmp/$1.log" >&2
   exit 1
-fi
+}
+wait_healthy fakeupstox "$upstox_pid" "http://$upstox_addr/stats"
+wait_healthy quant "$quant_pid" "http://$quant_addr/health"
+wait_healthy gateway "$gw_pid" "http://$gw_addr/api/v1/health"
 
 cd "$root/web"
 status=0
 VYUHA_GATEWAY_URL="http://$gw_addr" VYUHA_WEB_PORT="$web_port" VYUHA_E2E_USER="$user" VYUHA_E2E_PASSWORD="$password" \
   VYUHA_E2E_MD_USER=e2e_md VYUHA_E2E_PERF_USER=e2e_perf VYUHA_E2E_OC_USER=e2e_oc VYUHA_E2E_MOV_USER=e2e_mov VYUHA_E2E_OUTAGE_USER=e2e_outage VYUHA_E2E_FAKEFEED="$feed_addr" \
+  VYUHA_E2E_DL_USER=e2e_dl VYUHA_E2E_DLUI_USER=e2e_dlui VYUHA_E2E_DL_TOKEN="$dummy_token" VYUHA_E2E_FAKEUPSTOX="$upstox_addr" \
+  VYUHA_E2E_GATEWAY_LOG="$tmp/gateway.log" VYUHA_E2E_QUANT_LOG="$tmp/quant.log" \
   pnpm exec playwright test "$@" || status=$?
 if [ $status -ne 0 ]; then
-  echo "── gateway log ──" >&2
-  cat "$tmp/gateway.log" >&2
+  echo "── gateway log (without its request lines) ──" >&2
+  grep -v '"msg":"http request"' "$tmp/gateway.log" >&2 || true
+  echo "── quant log ──" >&2
+  cat "$tmp/quant.log" >&2
 fi
 exit $status

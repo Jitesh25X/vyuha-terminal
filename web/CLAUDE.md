@@ -24,7 +24,7 @@ e2e/              Playwright tests incl. perf trace test
 pnpm dev            # http://127.0.0.1:5173, /api proxied to the gateway (VYUHA_GATEWAY_URL, default :8080; run `make dev-gateway`)
 pnpm test --run     # vitest (node environment: pure logic only, no DOM library)
 pnpm lint           # tsc --noEmit (strict); ESLint/Prettier are not installed (owner choice, 2026-10-28)
-make e2e            # from the repo root: throwaway gateway + DB + gateway/cmd/fakefeed, then Playwright (incl. the 60 s perf test)
+make e2e            # from the repo root: throwaway gateway + quant service (needs uv) + DB + fake feed and fake Upstox (gateway/cmd/fakefeed, fakeupstox), then Playwright (incl. the 60 s perf test)
 ```
 
 ## Rules
