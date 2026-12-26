@@ -6,10 +6,16 @@ or fetched again: its bars merge away as duplicates and the catalogue catches up
 plans only the dates nobody has finished. A chunk with rejected rows (unreadable, invalid, or a whole day outside any
 known session) or a trading day with no bars isn't recorded, so a re-run retries it. Days before an
 instrument's first bar aren't gaps: it wasn't listed yet.
+
+Two ways in, one implementation: `run` (the CLI: checks and runs in one process) and `prepare` + `run_job`
+(the API: `serve` checks and queues, a child process runs). Both store the same `spec`, so either resumes
+the other's job. One download runs at a time, held by an advisory lock. `cancelled` is written by the gateway
+and never overwritten here: every status change names the state it expects.
 """
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
 import logging
@@ -17,6 +23,7 @@ from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
+from time import monotonic
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
@@ -27,7 +34,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .. import config, db
 from .lake import SCHEMA, PartitionWrite, empty_bars, to_price_units, write_bars
 from .limits import UPSTOX_INTERVALS, UPSTOX_RATE, IntervalLimit, pace_seconds
-from .upstox_history import API_BASE, DownloadError, UpstoxHistory, preflight_source_ip
+from .upstox_history import API_BASE, DownloadError, StaticIPNotOnHost, UpstoxHistory, preflight_source_ip
 
 log = logging.getLogger("vyuha.download")
 
@@ -48,6 +55,22 @@ class SpecError(DownloadError):
 
 class JobBusy(DownloadError):
     code = "DOWNLOAD_ALREADY_RUNNING"
+
+    def __init__(self, message: str, job_id: str | None = None) -> None:
+        super().__init__(message)
+        self.job_id = job_id  # the job that is running, when this service's own child runs it
+
+
+class JobNotQueued(DownloadError):
+    code = "DOWNLOAD_JOB_NOT_QUEUED"
+
+
+class NoSuchJob(DownloadError):
+    code = "DOWNLOAD_JOB_NOT_FOUND"
+
+
+class _Cancelled(Exception):
+    """The job's row is no longer `running`: stop, keep what is recorded."""
 
 
 class AccountNotUsable(DownloadError):
@@ -276,6 +299,19 @@ async def _instruments(conn: db.Conn, symbols: list[str]) -> list[Instrument]:
     return out
 
 
+async def _instruments_by_id(conn: db.Conn, ids: Sequence[int]) -> list[Instrument]:
+    rows = await conn.fetch(
+        """SELECT id, upstox_key, exchange::text || ':' || tradingsymbol AS label FROM instrument
+           WHERE id = ANY($1::bigint[]) AND valid_to IS NULL AND upstox_key IS NOT NULL ORDER BY id""",
+        list(ids),
+    )
+    if missing := sorted(set(ids) - {r["id"] for r in rows}):
+        raise SpecError(
+            f"not current in the instrument master with an Upstox key: {', '.join(map(str, missing))}"
+        )
+    return [Instrument(r["id"], r["upstox_key"], r["label"]) for r in rows]
+
+
 async def _plan(
     conn: db.Conn, spec: JobSpec, limit: IntervalLimit, items: list[Instrument], to: date
 ) -> list[Chunk]:
@@ -380,49 +416,271 @@ async def _upsert_dataset(tx: db.Conn, interval: str, instrument_id: int, w: Par
     )
 
 
-async def _fail(conn: db.Conn, job_id: Any, who: dict[str, Any], error: str) -> None:
-    """Best effort: the failure may be the database itself, and then a re-run resumes the job anyway."""
+_INTERRUPTED = "DOWNLOAD_INTERRUPTED: the job stopped before it finished, run it again to resume"
+_LOCK_WAIT_S = 5.0  # how long a child waits for the lock: a `prepare` or a sweep holds it only briefly
+_REAP_WAIT_S = 10.0  # Postgres may notice a killed child, and free its lock, only after a moment
+
+
+@dataclass(frozen=True, slots=True)
+class _Account:
+    id: Any
+    source_ip: str
+
+
+@dataclass(frozen=True, slots=True)
+class _Work:
+    """A checked job: what is left to fetch, and the spec as stored (the same for every way in)."""
+
+    spec: JobSpec
+    items: list[Instrument]
+    to: date
+    chunks: list[Chunk]
+    holidays: dict[date, list[tuple[time, time]]]
+
+    @property
+    def stored(self) -> dict[str, Any]:
+        return {
+            "interval": self.spec.interval,
+            "from": self.spec.from_.isoformat(),
+            "to": self.to.isoformat(),
+            "instruments": sorted(i.id for i in self.items),
+            "include_expired": False,
+        }
+
+
+def public_text(e: DownloadError) -> str:
+    """The message without its code, safe for the job row and for users: never an IP address."""
+    if isinstance(e, StaticIPNotOnHost):
+        return "the account's static IP is not an address of this host"
+    return str(e.args[0]) if e.args else "the download failed"
+
+
+def _stored_error(e: Exception) -> str:
+    # DownloadError text is written to be safe to store; anything else gets only its type.
+    return f"{e.code}: {public_text(e)}" if isinstance(e, DownloadError) else f"INTERNAL: {type(e).__name__}"
+
+
+async def _account(conn: db.Conn, account: str) -> _Account:
+    row = await conn.fetchrow(
+        """SELECT id, broker::text AS broker, host(static_ip) AS static_ip, data_entitled, status::text AS status
+           FROM broker_account WHERE id = $1::uuid""",
+        account,
+    )
+    if row is None:
+        raise AccountNotUsable("no such broker account")
+    if row["broker"] != SOURCE:
+        raise AccountNotUsable(f"M4.1 downloads through Upstox accounts only, not {row['broker']}")
+    if row["status"] == "disabled":
+        raise AccountNotUsable("the account is disabled")
+    if not row["data_entitled"]:
+        raise AccountNotUsable("the account is not data-entitled")
+    return _Account(row["id"], row["static_ip"])
+
+
+async def _user(conn: db.Conn, username: str, account_id: Any) -> Any:
+    """The CLI's rule: the operator names an active user, and admins and risk managers need no mapping."""
+    user_id = await conn.fetchval(
+        """SELECT u.id FROM app_user u
+           WHERE u.username = $1 AND u.is_active AND (u.role IN ('admin', 'risk_manager') OR EXISTS
+             (SELECT 1 FROM account_user_map m WHERE m.user_id = u.id AND m.account_id = $2))""",
+        username,
+        account_id,
+    )
+    if user_id is None:
+        raise AccountNotUsable(f"{username} is not an active user mapped to this account")
+    return user_id
+
+
+async def _viewer(conn: db.Conn, username: str, account_id: Any) -> Any:
+    """The API's rule (ADR-009): mapped to the account with can_view, whatever the role."""
+    user_id = await conn.fetchval(
+        """SELECT u.id FROM app_user u JOIN account_user_map m ON m.user_id = u.id
+           WHERE u.username = $1 AND u.is_active AND m.account_id = $2 AND m.can_view""",
+        username,
+        account_id,
+    )
+    if user_id is None:
+        raise AccountNotUsable("the user is not active and mapped to this account with view access")
+    return user_id
+
+
+async def _work(conn: db.Conn, spec: JobSpec, items: list[Instrument], now: datetime | None) -> _Work:
+    to = min(spec.to or date.max, last_finished_day(now))
+    chunks = await _plan(conn, spec, UPSTOX_INTERVALS[spec.interval], items, to)
+    holidays = _sessions(
+        await conn.fetch("SELECT day, special_session FROM exchange_holiday WHERE exchange = 'NSE'")
+    )
+    if not holidays or min(holidays).year > spec.from_.year:
+        raise SpecError(
+            "the holiday calendar doesn't reach back to this job: every holiday would look like a gap. "
+            "Run `vyuha-quant holidays seed`"
+        )
+    return _Work(spec, items, to, chunks, holidays)
+
+
+async def _lock(conn: db.Conn, wait_s: float = 0) -> bool:
+    """Takes the one-download-at-a-time lock, which lasts until this connection ends or `_unlock`."""
+    deadline = monotonic() + wait_s
+    while not await conn.fetchval("SELECT pg_try_advisory_lock($1, $2)", _LOCK_NAMESPACE, _LOCK_UPSTOX):
+        if monotonic() >= deadline:
+            return False
+        await asyncio.sleep(0.1)
+    return True
+
+
+async def _unlock(conn: db.Conn) -> None:
+    await conn.execute("SELECT pg_advisory_unlock($1, $2)", _LOCK_NAMESPACE, _LOCK_UPSTOX)
+
+
+# Every transaction here and in the gateway takes the job row first and the audit chain second.
+
+
+async def _settle(
+    conn: db.Conn,
+    job_id: Any,
+    status: Literal["done", "failed"],
+    payload: dict[str, Any],
+    *,
+    error: str | None = None,
+    was: Sequence[str] = ("running",),
+) -> bool:
+    """Ends a job, with its audit row. False if it isn't in one of the `was` states any more: somebody
+    cancelled it, and that stands."""
+    async with conn.transaction():
+        moved = await conn.fetchval(
+            """UPDATE download_job SET status = $2::text::job_status, error = $3, updated_at = now()
+               WHERE id = $1 AND status::text = ANY($4::text[]) RETURNING id""",
+            job_id,
+            status,
+            error,
+            list(was),
+        )
+        if moved is None:
+            return False
+        if error is not None:
+            payload = {**payload, "error": error}
+        await db.audit(conn, f"data.download.{status}", "download_job", str(job_id), payload)
+    return True
+
+
+async def _fail(
+    conn: db.Conn, job_id: Any, who: dict[str, Any], error: str, was: Sequence[str] = ("running",)
+) -> bool:
+    """Best effort: the failure may be the database itself, and then a re-run resumes the job anyway.
+    False only if the job had already ended."""
     try:
-        async with conn.transaction():
-            await conn.execute(
-                "UPDATE download_job SET status = 'failed', error = $2, updated_at = now() WHERE id = $1",
-                job_id,
-                error,
-            )
-            await db.audit(conn, "data.download.failed", "download_job", str(job_id), {**who, "error": error})
+        return await _settle(conn, job_id, "failed", who, error=error, was=was)
     except Exception:
         log.exception("could not record the failure of job %s", job_id)
+        return True
+
+
+async def _sweep(conn: db.Conn) -> int:
+    """Fails jobs whose process is gone. The caller holds the lock, so no `running` row has a live one.
+    `queued` rows get five minutes, for the gateway to send their token."""
+    async with conn.transaction():
+        rows = await conn.fetch(
+            """UPDATE download_job j SET status = 'failed', error = $1, updated_at = now()
+               FROM broker_account a, app_user u
+               WHERE a.id = j.account_id AND u.id = j.requested_by AND a.broker::text = $2
+                 AND (j.status = 'running' OR (j.status = 'queued' AND j.updated_at < now() - interval '5 min'))
+               RETURNING j.id, j.account_id, u.username""",
+            _INTERRUPTED,
+            SOURCE,
+        )
+        for r in rows:
+            who = {"account_id": str(r["account_id"]), "requested_by": r["username"], "error": _INTERRUPTED}
+            await db.audit(conn, "data.download.failed", "download_job", str(r["id"]), who)
+    return len(rows)
+
+
+async def sweep_stale(dsn: str, limit_s: float = 20.0) -> int:
+    """Fails interrupted jobs, unless a download is running (it did this itself when it began)."""
+    async with db.session(dsn, limit_s) as conn:
+        if not await _lock(conn):
+            return 0
+        try:
+            return await _sweep(conn)
+        finally:
+            await _unlock(conn)
+
+
+async def job_status(dsn: str, job_id: str, limit_s: float = 20.0) -> str | None:
+    async with db.session(dsn, limit_s) as conn:
+        status: str | None = await conn.fetchval(
+            "SELECT status::text FROM download_job WHERE id = $1::uuid", job_id
+        )
+        return status
+
+
+async def mark_interrupted(dsn: str, job_id: str, limit_s: float = 20.0) -> None:
+    """Records that a job's process died without ending it. A `running` row is touched only under the lock:
+    if another run holds that, it has already dealt with this row and may be running the job itself."""
+    async with db.session(dsn, limit_s) as conn:
+        row = await conn.fetchrow(
+            """SELECT j.account_id, u.username FROM download_job j JOIN app_user u ON u.id = j.requested_by
+               WHERE j.id = $1::uuid AND j.status IN ('queued', 'running')""",
+            job_id,
+        )
+        if row is None:
+            return
+        who = {"account_id": str(row["account_id"]), "requested_by": row["username"]}
+        # _settle, not _fail: the caller retries a database error, so it must see one.
+        if await _settle(conn, job_id, "failed", who, error=_INTERRUPTED, was=("queued",)):
+            return
+        if not await _lock(conn, _REAP_WAIT_S):
+            log.warning("job %s: another download holds the lock, leaving its row alone", job_id)
+            return
+        try:
+            await _settle(conn, job_id, "failed", who, error=_INTERRUPTED)
+        finally:
+            await _unlock(conn)
 
 
 async def _open_job(
-    conn: db.Conn, account_id: Any, user_id: Any, stored: dict[str, Any], total: int
+    conn: db.Conn,
+    account_id: Any,
+    user_id: Any,
+    stored: dict[str, Any],
+    total: int,
+    status: Literal["queued", "running"],
 ) -> tuple[Any, int]:
-    """Continues this account's unfinished job for the same spec, or starts one. Returns (id, chunks done)."""
+    """Continues this account's unfinished job for the same spec, or starts one. Returns (id, chunks done).
+    The caller holds the lock and has swept, so no row is `running`. The row is locked before it is changed:
+    one cancelled meanwhile no longer matches, and a cancelled job is never reused."""
     row = await conn.fetchrow(
         """SELECT id, progress FROM download_job
-           WHERE account_id = $1 AND spec = $2 AND status IN ('queued', 'running', 'failed')
-           ORDER BY created_at DESC LIMIT 1""",
+           WHERE account_id = $1 AND spec = $2 AND status IN ('queued', 'failed')
+           ORDER BY created_at DESC LIMIT 1 FOR UPDATE""",
         account_id,
         stored,
     )
     if row is None:
         job_id = await conn.fetchval(
             """INSERT INTO download_job (requested_by, account_id, spec, status, progress)
-               VALUES ($1, $2, $3, 'running', $4) RETURNING id""",
+               VALUES ($1, $2, $3, $4::text::job_status, $5) RETURNING id""",
             user_id,
             account_id,
             stored,
+            status,
             {"done": 0, "total": total, "last_cursor": None, "new_bars": 0},
         )
         return job_id, 0
     done = int(row["progress"].get("done", 0))
     await conn.execute(
-        """UPDATE download_job SET status = 'running', error = NULL, updated_at = now(),
-           progress = progress || $2 WHERE id = $1""",
+        """UPDATE download_job SET status = $2::text::job_status, requested_by = $3, error = NULL,
+           updated_at = now(), progress = progress || $4 WHERE id = $1""",
         row["id"],
-        {"total": done + total},
+        status,
+        user_id,
+        {"total": done + total, "new_bars": 0},  # new_bars counts the latest run only
     )
     return row["id"], done
+
+
+def _check_pace(pace: float | None, base_url: str) -> None:
+    if pace is not None and urlsplit(base_url).hostname not in ("127.0.0.1", "localhost"):
+        raise ValueError("a pace override is for a loopback API only: the real one gets the documented pace")
 
 
 async def run(
@@ -438,153 +696,271 @@ async def run(
     pace: float | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    if pace is not None and urlsplit(base_url).hostname not in ("127.0.0.1", "localhost"):
-        raise ValueError("a pace override is for a loopback API only: the real one gets the documented pace")
+    """`download run`: checks, opens and runs a job in one go."""
+    _check_pace(pace, base_url)
     conn = await db.connect(dsn)
     try:
-        acct = await conn.fetchrow(
-            """SELECT id, broker::text AS broker, host(static_ip) AS static_ip, data_entitled, status::text AS status
-               FROM broker_account WHERE id = $1::uuid""",
-            account,
-        )
-        if acct is None:
-            raise AccountNotUsable("no such broker account")
-        if acct["broker"] != SOURCE:
-            raise AccountNotUsable(f"M4.1 downloads through Upstox accounts only, not {acct['broker']}")
-        if acct["status"] == "disabled":
-            raise AccountNotUsable("the account is disabled")
-        if not acct["data_entitled"]:
-            raise AccountNotUsable("the account is not data-entitled")
-        if not await conn.fetchval("SELECT pg_try_advisory_lock($1, $2)", _LOCK_NAMESPACE, _LOCK_UPSTOX):
-            raise JobBusy("another Upstox download is running")  # released when its connection dies
-        source_ip = acct["static_ip"]
-        preflight_source_ip(source_ip)
-        user_id = await conn.fetchval(
-            """SELECT u.id FROM app_user u
-               WHERE u.username = $1 AND u.is_active AND (u.role IN ('admin', 'risk_manager') OR EXISTS
-                 (SELECT 1 FROM account_user_map m WHERE m.user_id = u.id AND m.account_id = $2))""",
-            username,
-            acct["id"],
-        )
-        if user_id is None:
-            raise AccountNotUsable(f"{username} is not an active user mapped to this account")
-
-        limit = UPSTOX_INTERVALS[spec.interval]
-        items = await _instruments(conn, load_symbols(spec, spec_dir))
-        to = min(spec.to or date.max, last_finished_day(now))
-        chunks = await _plan(conn, spec, limit, items, to)
-        holidays = _sessions(
-            await conn.fetch("SELECT day, special_session FROM exchange_holiday WHERE exchange = 'NSE'")
-        )
-        if not holidays or min(holidays).year > spec.from_.year:
-            raise SpecError(
-                "the holiday calendar doesn't reach back to this job: every holiday would look like a gap. "
-                "Run `vyuha-quant holidays seed`"
-            )
-        stored = {
-            "interval": spec.interval,
-            "from": spec.from_.isoformat(),
-            "to": to.isoformat(),
-            "instruments": sorted(i.id for i in items),
-            "include_expired": False,
-        }
-        who = {"account_id": str(acct["id"]), "requested_by": username}
+        acct = await _account(conn, account)
+        if not await _lock(conn):
+            raise JobBusy("another Upstox download is running")
+        await _sweep(conn)
+        preflight_source_ip(acct.source_ip)
+        user_id = await _user(conn, username, acct.id)
+        work = await _work(conn, spec, await _instruments(conn, load_symbols(spec, spec_dir)), now)
+        who = {"account_id": str(acct.id), "requested_by": username}
         async with conn.transaction():
-            job_id, done = await _open_job(conn, acct["id"], user_id, stored, len(chunks))
-            await db.audit(
-                conn,
-                "data.download.start",
-                "download_job",
-                str(job_id),
-                {**stored, **who, "chunks": len(chunks), "resumed_at_chunk": done},
-            )
-
-        step = pace if pace is not None else pace_seconds(UPSTOX_RATE)
-        client: UpstoxHistory | None = None
-        totals = Totals()
-        try:
-            client = UpstoxHistory(token, source_ip, AsyncLimiter(1, step), base_url=base_url)
-            known_gaps = await _known_gaps(conn, [i.id for i in items])
-            first_days: dict[int, date | None] = {}
-            waiting: dict[int, list[Chunk]] = {}  # empty, with no bar yet to say whether it was listed
-            for c in chunks:
-                iid = c.instrument.id
-                raw = await client.candles(c.instrument.upstox_key, limit, c.start, c.end)
-                rejected_before = totals.dropped.rejected
-                bars = normalise(raw, spec.interval, holidays, totals.dropped)
-                rejected = totals.dropped.rejected != rejected_before
-                writes = write_bars(lake_dir, SOURCE, spec.interval, iid, bars)
-                totals.new_bars += sum(w.new_rows for w in writes)
-
-                if iid not in first_days:
-                    first_days[iid] = await _first_stored_day(conn, spec.interval, iid)
-                if not bars.is_empty():
-                    day = bars["ts"][0].astimezone(config.IST).date()
-                    first_days[iid] = min(day, first_days[iid] or day)
-                first = first_days[iid]
-                all_empty = _trading_days_without_bars(bars, c, holidays)
-                empty_days = [d for d in all_empty if (iid, d) not in known_gaps]
-                totals.days_known_gap += len(all_empty) - len(empty_days)
-                gaps = [d for d in empty_days if first is not None and d >= first]
-                totals.days_without_bars += len(gaps)
-                totals.days_before_first_bar += len(empty_days) - len(gaps)
-                if gaps:
-                    log.error(
-                        "no bars: %s %s %d trading day(s) from %s, not recorded",
-                        c.instrument.label,
-                        spec.interval,
-                        len(gaps),
-                        gaps[0],
-                    )
-                if rejected:
-                    log.error("rejected rows: %s %s..%s not recorded", c.instrument.label, c.start, c.end)
-
-                wait = first is None and bool(empty_days) and not rejected
-                complete = not rejected and not gaps and not wait
-                settled = waiting.pop(iid, []) if first is not None else []
-                if wait:
-                    waiting.setdefault(iid, []).append(c)
-                elif not complete:
-                    totals.chunks_incomplete += 1
-                done += len(settled) + (1 if complete else 0)
-                async with conn.transaction():
-                    for w in writes:
-                        await _upsert_dataset(conn, spec.interval, iid, w)
-                    for ready in [*settled, *([c] if complete else [])]:
-                        await _record_coverage(conn, spec.interval, ready, job_id)
-                    await conn.execute(
-                        """UPDATE download_job SET updated_at = now(), progress = progress || $2 WHERE id = $1""",
-                        job_id,
-                        {
-                            "done": done,
-                            "last_cursor": f"{iid}:{c.end}",
-                            "new_bars": totals.new_bars,
-                        },
-                    )
-            for held in waiting.values():  # no bar at all: a wrong key or a broker hole, never a success
-                totals.chunks_incomplete += len(held)
-                log.error("no bars at all: %s %s, not recorded", held[0].instrument.label, spec.interval)
-        except Exception as e:
-            # DownloadError text is written to be safe to store; anything else gets only its type.
-            error = str(e) if isinstance(e, DownloadError) else f"INTERNAL: {type(e).__name__}"
-            await _fail(conn, job_id, who, error)
-            raise
-        finally:
-            if client is not None:
-                totals.requests, totals.http_429 = client.requests, client.rate_limited
-                await client.aclose()
-            log.info("download totals: %s", asdict(totals))
-        if totals.chunks_incomplete:  # not done: stays resumable, and the CLI exits non-zero
-            error = f"DOWNLOAD_INCOMPLETE: {totals.chunks_incomplete} chunk(s) had rejected rows or gaps, run again"
-            await _fail(conn, job_id, {**who, **asdict(totals)}, error)
-        else:
-            async with conn.transaction():
-                await conn.execute(
-                    "UPDATE download_job SET status = 'done', updated_at = now() WHERE id = $1", job_id
-                )
-                await db.audit(
-                    conn, "data.download.done", "download_job", str(job_id), {**who, **asdict(totals)}
-                )
-        return {"job_id": str(job_id), "to": to, "chunks": len(chunks), **asdict(totals)}
+            job_id, done = await _open_job(conn, acct.id, user_id, work.stored, len(work.chunks), "running")
+            await _audit_open(conn, "data.download.start", job_id, work, who, done)
+        return await _execute(
+            conn,
+            job_id,
+            done,
+            work,
+            who,
+            acct.source_ip,
+            token,
+            lake_dir=lake_dir,
+            base_url=base_url,
+            pace=pace,
+        )
     finally:
         await conn.close()
+
+
+async def _audit_open(
+    conn: db.Conn, action: str, job_id: Any, work: _Work, who: dict[str, Any], done: int
+) -> None:
+    payload = {**work.stored, **who, "chunks": len(work.chunks), "resumed_at_chunk": done}
+    await db.audit(conn, action, "download_job", str(job_id), payload)
+
+
+async def prepare(
+    dsn: str,
+    spec: JobSpec,
+    instrument_ids: Sequence[int],
+    *,
+    account: str,
+    username: str,
+    now: datetime | None = None,
+    limit_s: float = 20.0,
+) -> dict[str, Any]:
+    """First half of an API job: checks it and leaves its row `queued` for `run_job`. No token yet."""
+    async with db.session(dsn, limit_s) as conn:
+        acct = await _account(conn, account)
+        user_id = await _viewer(conn, username, acct.id)
+        preflight_source_ip(acct.source_ip)
+        work = await _work(conn, spec, await _instruments_by_id(conn, instrument_ids), now)
+        if not await _lock(conn):
+            raise JobBusy("another Upstox download is running")
+        try:
+            await _sweep(conn)
+            who = {"account_id": str(acct.id), "requested_by": username}
+            async with conn.transaction():
+                job_id, done = await _open_job(
+                    conn, acct.id, user_id, work.stored, len(work.chunks), "queued"
+                )
+                await _audit_open(conn, "data.download.queued", job_id, work, who, done)
+        finally:
+            await _unlock(conn)
+    return {
+        "job_id": str(job_id),
+        "chunks": len(work.chunks),
+        "total": done + len(work.chunks),
+        "done": done,
+        "estimated_minutes": round(len(work.chunks) * pace_seconds(UPSTOX_RATE) / 60, 1),
+        "from": spec.from_,
+        "to": work.to,
+    }
+
+
+async def run_job(
+    dsn: str,
+    job_id: str,
+    *,
+    token: str,
+    lake_dir: Path,
+    base_url: str = API_BASE,
+    pace: float | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Second half of an API job, in its own process: takes a `queued` row and runs its stored spec. What
+    `prepare` checked is checked again: minutes may have passed."""
+    _check_pace(pace, base_url)
+    conn = await db.connect(dsn)
+    try:
+        job = await conn.fetchrow(
+            """SELECT j.id, j.account_id, j.spec, u.username FROM download_job j
+               JOIN app_user u ON u.id = j.requested_by WHERE j.id = $1::uuid""",
+            job_id,
+        )
+        if job is None:
+            raise NoSuchJob("no such download job")
+        who = {"account_id": str(job["account_id"]), "requested_by": job["username"]}
+        if not await _lock(conn, _LOCK_WAIT_S):
+            busy = JobBusy("another Upstox download is running")
+            await _fail(conn, job["id"], who, _stored_error(busy), was=("queued",))
+            raise busy
+        claimed = await conn.fetchrow(
+            """UPDATE download_job SET status = 'running', error = NULL, updated_at = now()
+               WHERE id = $1 AND status = 'queued' RETURNING progress""",
+            job["id"],
+        )
+        if claimed is None:
+            raise JobNotQueued("the job is not waiting to start")
+        done = int(claimed["progress"].get("done", 0))
+        try:
+            acct = await _account(conn, who["account_id"])
+            await _viewer(conn, job["username"], acct.id)
+            preflight_source_ip(acct.source_ip)
+            spec = JobSpec.model_validate({k: job["spec"][k] for k in ("interval", "from", "to")})
+            work = await _work(conn, spec, await _instruments_by_id(conn, job["spec"]["instruments"]), now)
+            async with conn.transaction():
+                await conn.execute(
+                    "UPDATE download_job SET progress = progress || $2, updated_at = now() WHERE id = $1",
+                    job["id"],
+                    {"total": done + len(work.chunks)},
+                )
+                await _audit_open(conn, "data.download.start", job["id"], work, who, done)
+        except Exception as e:
+            await _fail(conn, job["id"], who, _stored_error(e))
+            raise
+        return await _execute(
+            conn,
+            job["id"],
+            done,
+            work,
+            who,
+            acct.source_ip,
+            token,
+            lake_dir=lake_dir,
+            base_url=base_url,
+            pace=pace,
+        )
+    finally:
+        await conn.close()
+
+
+async def _execute(
+    conn: db.Conn,
+    job_id: Any,
+    done: int,
+    work: _Work,
+    who: dict[str, Any],
+    source_ip: str,
+    token: str,
+    *,
+    lake_dir: Path,
+    base_url: str,
+    pace: float | None,
+) -> dict[str, Any]:
+    """Fetches a `running` job's chunks and ends it. The caller's connection holds the lock throughout."""
+    interval, limit, holidays = work.spec.interval, UPSTOX_INTERVALS[work.spec.interval], work.holidays
+
+    async def still_running() -> None:
+        if await conn.fetchval("SELECT status::text FROM download_job WHERE id = $1", job_id) != "running":
+            raise _Cancelled
+
+    step = pace if pace is not None else pace_seconds(UPSTOX_RATE)
+    client: UpstoxHistory | None = None
+    totals = Totals()
+    cancelled = False
+    try:
+        limiter = AsyncLimiter(1, step)
+        if work.chunks:
+            # The job before this one may have sent its last request just before it let go of the lock. A new
+            # limiter knows nothing of that: use up its free slot, so the first request waits a full step.
+            await limiter.acquire()
+        client = UpstoxHistory(token, source_ip, limiter, base_url=base_url, before_request=still_running)
+        known_gaps = await _known_gaps(conn, [i.id for i in work.items])
+        first_days: dict[int, date | None] = {}
+        waiting: dict[int, list[Chunk]] = {}  # empty, with no bar yet to say whether it was listed
+        for c in work.chunks:
+            iid = c.instrument.id
+            raw = await client.candles(c.instrument.upstox_key, limit, c.start, c.end)
+            rejected_before = totals.dropped.rejected
+            bars = normalise(raw, interval, holidays, totals.dropped)
+            rejected = totals.dropped.rejected != rejected_before
+            writes = write_bars(lake_dir, SOURCE, interval, iid, bars)
+            totals.new_bars += sum(w.new_rows for w in writes)
+
+            if iid not in first_days:
+                first_days[iid] = await _first_stored_day(conn, interval, iid)
+            if not bars.is_empty():
+                day = bars["ts"][0].astimezone(config.IST).date()
+                first_days[iid] = min(day, first_days[iid] or day)
+            first = first_days[iid]
+            all_empty = _trading_days_without_bars(bars, c, holidays)
+            empty_days = [d for d in all_empty if (iid, d) not in known_gaps]
+            totals.days_known_gap += len(all_empty) - len(empty_days)
+            gaps = [d for d in empty_days if first is not None and d >= first]
+            totals.days_without_bars += len(gaps)
+            totals.days_before_first_bar += len(empty_days) - len(gaps)
+            if gaps:
+                log.error(
+                    "no bars: %s %s %d trading day(s) from %s, not recorded",
+                    c.instrument.label,
+                    interval,
+                    len(gaps),
+                    gaps[0],
+                )
+            if rejected:
+                log.error("rejected rows: %s %s..%s not recorded", c.instrument.label, c.start, c.end)
+
+            wait = first is None and bool(empty_days) and not rejected
+            complete = not rejected and not gaps and not wait
+            settled = waiting.pop(iid, []) if first is not None else []
+            if wait:
+                waiting.setdefault(iid, []).append(c)
+            elif not complete:
+                totals.chunks_incomplete += 1
+            done += len(settled) + (1 if complete else 0)
+            # The bars are in the lake by now, so they are recorded even if the job was cancelled meanwhile:
+            # dropping them would leave the catalogue behind the files. The status is only read.
+            async with conn.transaction():
+                status = await conn.fetchval(
+                    """UPDATE download_job SET updated_at = now(), progress = progress || $2
+                       WHERE id = $1 RETURNING status::text""",
+                    job_id,
+                    {
+                        "done": done,
+                        "last_cursor": f"{iid}:{c.end}",
+                        "new_bars": totals.new_bars,
+                    },
+                )
+                for w in writes:
+                    await _upsert_dataset(conn, interval, iid, w)
+                for ready in [*settled, *([c] if complete else [])]:
+                    await _record_coverage(conn, interval, ready, job_id)
+            if status != "running":
+                raise _Cancelled
+        for held in waiting.values():  # no bar at all: a wrong key or a broker hole, never a success
+            totals.chunks_incomplete += len(held)
+            log.error("no bars at all: %s %s, not recorded", held[0].instrument.label, interval)
+    except _Cancelled:
+        cancelled = True
+    except Exception as e:
+        await _fail(conn, job_id, who, _stored_error(e))
+        raise
+    finally:
+        if client is not None:
+            totals.requests, totals.http_429 = client.requests, client.rate_limited
+            await client.aclose()
+        log.info("download totals: %s", asdict(totals))
+    ending = {**who, **asdict(totals)}
+    if not cancelled:
+        if totals.chunks_incomplete:  # not done: stays resumable, and the CLI exits non-zero
+            error = f"DOWNLOAD_INCOMPLETE: {totals.chunks_incomplete} chunk(s) had rejected rows or gaps, run again"
+            cancelled = not await _fail(conn, job_id, ending, error)
+        else:
+            cancelled = not await _settle(conn, job_id, "done", ending)
+    if cancelled:
+        log.warning("job %s was cancelled; what it recorded is kept", job_id)
+        async with conn.transaction():
+            await db.audit(conn, "data.download.stopped", "download_job", str(job_id), ending)
+    return {
+        "job_id": str(job_id),
+        "to": work.to,
+        "chunks": len(work.chunks),
+        "cancelled": cancelled,
+        **asdict(totals),
+    }

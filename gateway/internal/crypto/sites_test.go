@@ -20,16 +20,18 @@ import (
 // function that should go through the audited helper fails.
 var permittedDecrypts = map[string]map[string]int{
 	"internal/auth/service.go:Service.totpOK":         {"Open": 1},            // login TOTP verification
-	"internal/brokers/accounts.go:OpenAccessToken":    {"Open": 1},            // vyuhactl download run
+	"internal/brokers/accounts.go:OpenAccessToken":    {"Open": 1},            // the helper for the two download callers below
 	"internal/brokers/service.go:Service.LoginURL":    {"openAudited": 1},     // broker login URL
 	"internal/brokers/service.go:Service.complete":    {"openAudited": 2},     // token exchange and StartSession
 	"internal/brokers/service.go:Service.openAudited": {"Open": 1},            // the helper those two go through
 	"internal/crypto/envelope.go:Envelope.Open":       {"Open": 1},            // the implementation itself
-	"cmd/vyuhactl/download.go:runDownload":            {"OpenAccessToken": 1}, // the only caller of OpenAccessToken
+	"cmd/vyuhactl/download.go:runDownload":            {"OpenAccessToken": 1}, // vyuhactl download run
+	"internal/downloads/service.go:Service.handOver":  {"OpenAccessToken": 1}, // POST /data/jobs; it repeats every check itself first
+	"internal/downloads/service.go:Service.start":     {"handOver": 1},        // its only caller, reached after the same checks
 }
 
 // Names that reach a decrypt, however they're used.
-var decryptNames = map[string]bool{"Open": true, "openAudited": true, "OpenAccessToken": true}
+var decryptNames = map[string]bool{"Open": true, "openAudited": true, "OpenAccessToken": true, "handOver": true}
 
 // Packages whose Open has nothing to do with secrets, by name and exact import path. Any other .Open counts as a
 // decrypt, so a new variable name can't hide one, nor can a local named after one of these.
@@ -258,6 +260,7 @@ func TestDecryptSiteCheckCatchesNewCalls(t *testing.T) {
 		"a dot-imported helper":          `package x; import . "b/brokers"; func f() { OpenAccessToken(ctx) }`,
 		"an alias named after a package": `package x; import (_ "os"; os "b/brokers"); func f() { os.Open(a); os.OpenAccessToken(a) }`,
 		"a helper off a harmless name":   `package x; import "os"; func f() { os.OpenAccessToken(ctx) }`,
+		"the download hand-over":         `package x; func (s *Service) retry() { s.handOver(ctx, "u") }`,
 		"a package not imported":         `package x; func f() { sql.Open(sealed, ad) }`,
 	} {
 		if len(decryptCalls(t, "x.go", src)) == 0 {

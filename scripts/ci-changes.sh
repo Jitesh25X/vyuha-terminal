@@ -29,7 +29,10 @@ fi
 {
   echo "engine=$(match '^(engine|proto)/')"
   echo "gateway=$(match '^(gateway|proto|db)/')"
-  echo "quant=$(match '^(quant|db)/')"
-  echo "web=$(match '^(web|gateway|proto|db)/')" # the e2e builds and runs the gateway
+  # Quant tests read two gateway files. vyuhactl's download.go: the two allow-lists of a download job's
+  # environment must match. quantc's download.go: quant's time limits must fit inside the gateway's.
+  echo "quant=$(match '^((quant|db)/|gateway/(cmd/vyuhactl|internal/quantc)/download\.go$)')"
+  # The e2e builds and runs the gateway and the quant service (its source and locked dependencies, not its tests).
+  echo "web=$(match '^((web|gateway|proto|db|quant/src)/|quant/(pyproject\.toml|uv\.lock)$)')"
 } >>"$out"
 echo "· ci-changes: $(wc -l <<<"$files" | tr -d ' ') files changed" >&2

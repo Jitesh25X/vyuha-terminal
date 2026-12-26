@@ -16,8 +16,10 @@ from .costs import store as cost_store
 from .costs.model import Broker, Component
 from .data import banlist, download, holidays
 from .data.instruments import sync
+from .data.upstox_history import check_token
 
 EXIT_INCOMPLETE = 3  # a download finished with chunks it couldn't record: partial, never a success
+EXIT_CANCELLED = 4  # a download was cancelled; what it recorded is kept
 
 
 class _JsonFormatter(logging.Formatter):
@@ -80,6 +82,8 @@ def _parser() -> argparse.ArgumentParser:
     dr.add_argument("--spec", type=Path, required=True)
     dr.add_argument("--account", required=True, help="broker account id")
     dr.add_argument("--user", required=True, help="username requesting the job")
+    rj = dl.add_parser("run-job", help="internal: `serve` starts this for a queued job, token on stdin")
+    rj.add_argument("--job", required=True, help="download job id")
     kg = dl.add_parser(
         "known-gap", help="record that one instrument really has no bars on one day (admin, audited)"
     )
@@ -124,10 +128,7 @@ async def _run(a: argparse.Namespace, settings: config.Settings) -> dict[str, An
             return await download.add_known_gap(dsn, a.symbol, a.day, a.reason, a.user)
         case ("download", "run"):
             spec = download.JobSpec.model_validate_json(a.spec.read_text())
-            token = sys.stdin.readline().strip()  # never argv or the environment
-            if not token:
-                raise ValueError("no access token on stdin: start jobs with `vyuhactl download run`")
-            logging.getLogger("httpx").setLevel(logging.WARNING)  # one INFO line per request
+            token = _read_token()
             return await download.run(
                 dsn,
                 spec,
@@ -139,7 +140,25 @@ async def _run(a: argparse.Namespace, settings: config.Settings) -> dict[str, An
                 base_url=settings.upstox_api_base,
                 pace=settings.download_pace_s,
             )
+        case ("download", "run-job"):
+            return await download.run_job(
+                dsn,
+                a.job,
+                token=_read_token(),
+                lake_dir=settings.data_lake_dir,
+                base_url=settings.upstox_api_base,
+                pace=settings.download_pace_s,
+            )
     raise AssertionError(a)
+
+
+def _read_token() -> str:
+    """The access token from stdin: argv and the environment are visible to other processes."""
+    token = sys.stdin.readline().strip()
+    if not token:
+        raise ValueError("no access token on stdin: start jobs with `vyuhactl download run`")
+    logging.getLogger("httpx").setLevel(logging.WARNING)  # one INFO line per request
+    return check_token(token)
 
 
 def _serve(settings: config.Settings) -> int:
@@ -148,9 +167,12 @@ def _serve(settings: config.Settings) -> int:
 
     from .api.app import create_app
 
-    host, _, port = settings.http_addr.rpartition(":")
     uvicorn.run(
-        create_app(settings), host=host.strip("[]"), port=int(port), log_config=None, access_log=False
+        create_app(settings),
+        host=settings.http_host,
+        port=int(settings.http_addr.rpartition(":")[2]),
+        log_config=None,
+        access_log=False,
     )
     return 0
 
@@ -167,6 +189,9 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as e:
         print(json.dumps({"ok": False, "error": f"{type(e).__name__}: {e}"}))
         return 1
+    if report.get("cancelled"):
+        print(json.dumps({"ok": False, **report}, default=str))
+        return EXIT_CANCELLED
     if report.get("chunks_incomplete"):
         print(json.dumps({"ok": False, **report}, default=str))
         return EXIT_INCOMPLETE

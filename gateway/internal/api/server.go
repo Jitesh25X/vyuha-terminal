@@ -13,6 +13,7 @@ import (
 	"github.com/Jitesh25X/vyuha-terminal/gateway/internal/auth"
 	"github.com/Jitesh25X/vyuha-terminal/gateway/internal/brokers"
 	"github.com/Jitesh25X/vyuha-terminal/gateway/internal/config"
+	"github.com/Jitesh25X/vyuha-terminal/gateway/internal/downloads"
 	"github.com/Jitesh25X/vyuha-terminal/gateway/internal/ratelimit"
 )
 
@@ -36,6 +37,7 @@ type Server struct {
 	brokers      *brokers.Service
 	md           *MarketData
 	oc           *OptionChains
+	downloads    *downloads.Service
 	constituents ConstituentSource
 	logger       *slog.Logger
 
@@ -66,6 +68,12 @@ func (s *Server) WithTrustedProxies(p []netip.Prefix) *Server {
 // WithBrokers enables the broker login routes.
 func (s *Server) WithBrokers(b *brokers.Service) *Server {
 	s.brokers = b
+	return s
+}
+
+// WithDownloads enables the /data/* routes.
+func (s *Server) WithDownloads(d *downloads.Service) *Server {
+	s.downloads = d
 	return s
 }
 

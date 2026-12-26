@@ -139,9 +139,10 @@ func pinsOneHost(ip netip.Addr) bool {
 // ErrNoLiveToken means the account has no unexpired access token: the user must do the daily login.
 var ErrNoLiveToken = errors.New("brokers: no live access token: do the daily broker login first")
 
-// OpenAccessToken decrypts an account's current access token for a local job (vyuhactl download run)
-// and audits it; account is an id or broker:client_code. It returns the account id and the token, which
-// the caller must zero after use (see gateway/CLAUDE.md).
+// OpenAccessToken decrypts an account's current access token for a local download job and audits it. Its only
+// callers are vyuhactl download run and downloads.Service (POST /data/jobs), two of the permitted decrypt sites in
+// gateway/CLAUDE.md. account is an id or broker:client_code. It returns the account id and the token, which the
+// caller must zero after use. Pass a pool, not a transaction: the audit row must be committed before the token is used.
 func OpenAccessToken(ctx context.Context, db store.DBTX, env *vcrypto.Envelope, account, requestedBy, purpose string, now time.Time) (string, []byte, error) {
 	q := store.New(db)
 	aid, err := accountID(ctx, q, account)

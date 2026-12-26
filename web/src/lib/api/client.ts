@@ -6,6 +6,8 @@ const BASE = "/api/v1";
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
+  /** The problem's `detail`: the server's explanation for the user, when it gave one. */
+  readonly detail: string | undefined;
   readonly retryAfter: number | undefined;
   readonly lockedUntil: string | undefined;
 
@@ -14,6 +16,7 @@ export class ApiError extends Error {
     this.name = "ApiError";
     this.status = status;
     this.code = problem.code ?? `HTTP_${status}`;
+    this.detail = problem.detail || undefined;
     this.retryAfter = retryAfter;
     this.lockedUntil = problem.locked_until;
   }

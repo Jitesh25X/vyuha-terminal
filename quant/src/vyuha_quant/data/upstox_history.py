@@ -27,6 +27,8 @@ log = logging.getLogger("vyuha.download.upstox")
 API_BASE = "https://api.upstox.com"
 MAX_TRIES = 5
 BACKOFF_BASE_S = 1.0
+WAIT_SLICE_S = 1.0
+MAX_TOKEN = 4096  # Upstox's are JWTs of a few hundred
 
 
 class DownloadError(Exception):
@@ -68,6 +70,15 @@ def preflight_source_ip(ip: str) -> None:
             raise StaticIPNotOnHost(f"{ip} is not an address of this host") from None
 
 
+def check_token(token: str) -> str:
+    """Refuses what can't be a token before it reaches an HTTP header. The error never contains it."""
+    if not 0 < len(token) <= MAX_TOKEN:
+        raise ValueError("the access token is empty or too long")
+    if not all("!" <= c <= "~" for c in token):
+        raise ValueError("the access token has whitespace, control or non-ASCII characters")
+    return token
+
+
 class UpstoxHistory:
     def __init__(
         self,
@@ -77,7 +88,9 @@ class UpstoxHistory:
         *,
         base_url: str = API_BASE,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        before_request: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
+        self._before_request = before_request  # runs ahead of every try and while waiting; raises to stop
         self._limiter = limiter
         self._sleep = sleep
         self.requests = 0
@@ -98,6 +111,8 @@ class UpstoxHistory:
         path = f"/v3/historical-candle/{quote(key, safe='')}/{limit.unit}/{limit.value}/{end}/{start}"
         for attempt in range(MAX_TRIES):
             await self._limiter.acquire()
+            if self._before_request is not None:
+                await self._before_request()
             self.requests += 1
             try:
                 r = await self._client.get(path)
@@ -128,7 +143,13 @@ class UpstoxHistory:
         delay = BACKOFF_BASE_S * 2**attempt
         if retry_after and retry_after.isdigit():
             delay = max(delay, float(retry_after))
-        await self._sleep(delay)
+        if self._before_request is None:
+            await self._sleep(delay)
+            return
+        while delay > 0:  # Retry-After can be long: notice a cancel within a second or so
+            await self._sleep(min(delay, WAIT_SLICE_S))
+            delay -= WAIT_SLICE_S
+            await self._before_request()
 
 
 def _error_code(text: str) -> str:

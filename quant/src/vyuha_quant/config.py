@@ -6,6 +6,7 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
+from ipaddress import ip_address
 from pathlib import Path
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
@@ -35,6 +36,10 @@ class Settings:
     data_lake_dir: Path = Path("./data/lake")
     upstox_api_base: str = "https://api.upstox.com"  # overridable in dev only, for a local fake server
     download_pace_s: float | None = None  # dev only; default comes from data/limits.py
+
+    @property
+    def http_host(self) -> str:
+        return self.http_addr.rpartition(":")[0].strip("[]")
 
     def __repr__(self) -> str:  # never print credentials
         return (
@@ -100,6 +105,16 @@ def _float(e: Mapping[str, str], key: str, default: float) -> float:
         return float(raw) if raw else default
     except ValueError:
         raise ValueError(f"{key} must be a number, got {raw!r}") from None
+
+
+def is_loopback(host: str) -> bool:
+    """Whether a host name or address literal stands for this machine only."""
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def today_ist(now: datetime | None = None) -> date:
