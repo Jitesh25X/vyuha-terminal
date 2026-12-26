@@ -355,8 +355,8 @@ struct RecoveredOrder {
 };
 // NOLINTEND(readability-redundant-member-init)
 
-// Whether two orders are the same request under one client_order_id: everything a caller asks for, so not the
-// order id, the creation time or the slice intent.
+// Whether two orders are the same request under one client_order_id: every field but the order id, the
+// creation time and the slice intent, which a caller doesn't ask for.
 [[nodiscard]] bool same_request(const OrderDetails& a, const OrderDetails& b) noexcept;
 
 // Order state machine (F-EX-2). Single writer: only the core thread calls it. All storage is reserved up

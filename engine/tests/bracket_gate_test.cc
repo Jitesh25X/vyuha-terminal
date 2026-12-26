@@ -189,7 +189,7 @@ TEST(BracketShape, ATargetOutsideTheCircuitBandIsAWarningNotARefusal) {
   const GateDecision all = d.run_all(d.bracketed(Side::kBuy, rupees(97), rupees(111)));
   ASSERT_TRUE(all.approved.has_value()) << (all.rejection ? reason_text(*all.rejection) : "");
   ASSERT_EQ(all.warning_count, 1U);
-  EXPECT_EQ(reason_text(all.warning_list()[0]), "R-ORDER-SHAPE:bracket-target-band");
+  EXPECT_EQ(reason_text(all.warning_list()[0]), "R-ORDER-SHAPE:bracket-target");
   // A sell's target below the band likewise.
   expect_reason(d.check(RuleCode::kOrderShape, d.bracketed(Side::kSell, rupees(103), rupees(89))),
                 Verdict::kWarn, RuleReason::kBracketTargetBand);
@@ -588,6 +588,65 @@ TEST(BracketReducing, ACutOfABracketedEntryIsAModifyAndIsNotRefusedAsReducing) {
   EXPECT_TRUE(cut.approved.has_value()) << (cut.rejection ? reason_text(*cut.rejection) : "");
 }
 
+// ---- a bracket on an order that is itself a bracket's leg ----
+
+TEST(BracketOnLeg, IsRefusedBeforeAnyOtherBracketCheck) {
+  const BracketDesk d;
+  for (const Side side : {Side::kBuy, Side::kSell}) {
+    const bool buy = side == Side::kBuy;
+    OrderDetails o = d.bracketed(side, buy ? rupees(97) : rupees(103), buy ? rupees(104) : rupees(96));
+    EXPECT_PASS(d, kOrderShape, o);  // an entry
+    o.parent_id = id_of(9);
+    expect_reason(d.check(RuleCode::kOrderShape, o), Verdict::kReject, RuleReason::kBracketOnLeg);
+    // A leg closes, so it is reducing as well: being a leg is what is reported.
+    expect_reason(d.check_reducing(RuleCode::kOrderShape, o), Verdict::kReject, RuleReason::kBracketOnLeg);
+    OrderDetails off_grid = o;
+    off_grid.bracket->stop_trigger = Price::from_units(970'100);
+    expect_reason(d.check(RuleCode::kOrderShape, off_grid), Verdict::kReject, RuleReason::kBracketOnLeg);
+    OrderDetails sliced = o;
+    sliced.instrument_id = kSmallFreezeFut;
+    sliced.qty = 100;  // above the largest child, 75
+    expect_reason(d.check(RuleCode::kOrderShape, sliced), Verdict::kReject, RuleReason::kBracketOnLeg);
+    OrderDetails child = o;
+    child.slice_parent = oms::SliceParent{.id = id_of(8), .qty = 20};
+    expect_reason(d.check(RuleCode::kOrderShape, child), Verdict::kReject, RuleReason::kBracketOnLeg);
+  }
+}
+
+TEST(BracketOnLeg, ALegWithoutABracketIsUnaffected) {
+  const BracketDesk d;
+  OrderDetails leg = d.order();
+  leg.parent_id = id_of(9);
+  EXPECT_PASS(d, kOrderShape, leg);
+  EXPECT_EQ(d.check_reducing(RuleCode::kOrderShape, leg).verdict, Verdict::kPass);
+}
+
+// Through evaluate and check, for a leg that closes a position and for one with nothing to close.
+TEST(BracketOnLeg, EvaluateAndCheckRefuseItAndLetTheSameLegWithoutABracketGo) {
+  for (const bool closing : {true, false}) {
+    SCOPED_TRACE(closing ? "closing" : "opening");
+    BracketDesk d;
+    if (closing) {
+      d.fill(Side::kBuy, 10, rupees(100));
+    }
+    const RiskGate gate = RiskGate::create(d.chain, d.clock).value();
+    OrderDetails leg = d.bracketed(Side::kSell, rupees(103), rupees(96));
+    leg.parent_id = id_of(9);
+    const GateCheck checked = gate.check(d.ctx, leg);
+    ASSERT_TRUE(checked.rejection.has_value());
+    EXPECT_EQ(reason_text(*checked.rejection), "R-ORDER-SHAPE:bracket-on-leg");
+    const GateDecision refused = gate.evaluate(d.ctx, leg);
+    EXPECT_FALSE(refused.approved.has_value());
+    ASSERT_TRUE(refused.rejection.has_value());
+    EXPECT_EQ(reason_text(*refused.rejection), "R-ORDER-SHAPE:bracket-on-leg");
+    leg.bracket.reset();
+    const GateCheck plain = gate.check(d.ctx, leg);
+    EXPECT_TRUE(plain.passed()) << (plain.rejection ? reason_text(*plain.rejection) : "");
+    const GateDecision fine = gate.evaluate(d.ctx, leg);
+    EXPECT_TRUE(fine.approved.has_value()) << (fine.rejection ? reason_text(*fine.rejection) : "");
+  }
+}
+
 // ---- a bracket on an order the slicer would split (D-58 (4)) ----
 
 TEST(BracketSliced, TheTestIsTheSlicersOwn) {
@@ -897,6 +956,43 @@ TEST(BracketPureCut, AStaleLtpDoesNotRefuseTheCut) {
   EXPECT_EQ(reason_text(*priced.rejection), "R-ORDER-SHAPE:bracket-band");
 }
 
+// An order that somehow has both a parent_id and a bracket: every modify of it is refused, except a pure cut,
+// which only reduces risk.
+TEST(BracketOnLeg, AModifyIsRefusedButAPureCutGoes) {
+  BracketDesk d;
+  const RiskGate gate = RiskGate::create(d.chain, d.clock).value();
+  oms::Order o = resting(d);  // 10 at 100, stop 97
+  o.details.parent_id = id_of(9);
+  const auto expect_refused = [&](const ModifyRequest& request) {
+    const ModifyDecision out = gate.evaluate_modify(d.ctx, o, request);
+    EXPECT_FALSE(out.approved.has_value());
+    ASSERT_TRUE(out.rejection.has_value());
+    EXPECT_EQ(reason_text(*out.rejection), "R-ORDER-SHAPE:bracket-on-leg");
+  };
+  {
+    SCOPED_TRACE("reprice");
+    expect_refused({.price = rupees(101)});
+  }
+  {
+    SCOPED_TRACE("raise");
+    expect_refused({.qty = 12});
+  }
+  {
+    SCOPED_TRACE("a cut that names a price, even the order's own");
+    expect_refused({.qty = 5, .price = rupees(100)});
+  }
+  {
+    SCOPED_TRACE("a cut that names a trigger");
+    expect_refused({.qty = 5, .trigger = rupees(99)});
+  }
+  const ModifyDecision cut = gate.evaluate_modify(d.ctx, o, {.qty = 5});
+  EXPECT_TRUE(cut.approved.has_value()) << (cut.rejection ? reason_text(*cut.rejection) : "");
+  // The same leg without a bracket is repriced as any order is.
+  o.details.bracket.reset();
+  const ModifyDecision plain = gate.evaluate_modify(d.ctx, o, {.price = rupees(101)});
+  EXPECT_TRUE(plain.approved.has_value()) << (plain.rejection ? reason_text(*plain.rejection) : "");
+}
+
 TEST(BracketPureCut, TheSlicedCheckStillApplies) {
   const BracketDesk d;
   OrderDetails o = d.bracketed(Side::kBuy, rupees(97), rupees(104));
@@ -910,12 +1006,13 @@ TEST(BracketReasons, EachReasonHasAStableCode) {
   const auto text = [](RuleCode code, RuleReason reason) {
     return reason_text(RuleResult{.code = code, .reason = reason});
   };
+  EXPECT_EQ(text(RuleCode::kOrderShape, RuleReason::kBracketOnLeg), "R-ORDER-SHAPE:bracket-on-leg");
   EXPECT_EQ(text(RuleCode::kOrderShape, RuleReason::kBracketSliced), "R-ORDER-SHAPE:bracket-sliced");
   EXPECT_EQ(text(RuleCode::kOrderShape, RuleReason::kBracketReducing), "R-ORDER-SHAPE:bracket-reducing");
   EXPECT_EQ(text(RuleCode::kOrderShape, RuleReason::kBracketSide), "R-ORDER-SHAPE:bracket-side");
   EXPECT_EQ(text(RuleCode::kOrderShape, RuleReason::kBracketTick), "R-ORDER-SHAPE:bracket-tick");
   EXPECT_EQ(text(RuleCode::kOrderShape, RuleReason::kBracketBand), "R-ORDER-SHAPE:bracket-band");
-  EXPECT_EQ(text(RuleCode::kOrderShape, RuleReason::kBracketTargetBand), "R-ORDER-SHAPE:bracket-target-band");
+  EXPECT_EQ(text(RuleCode::kOrderShape, RuleReason::kBracketTargetBand), "R-ORDER-SHAPE:bracket-target");
   EXPECT_EQ(text(RuleCode::kDiscipline, RuleReason::kRewardRisk), "R-DISCIPLINE:reward-risk");
   EXPECT_EQ(text(RuleCode::kDiscipline, RuleReason::kNoBracket), "R-DISCIPLINE:no-bracket");
   EXPECT_EQ(text(RuleCode::kDiscipline, RuleReason::kNoTarget), "R-DISCIPLINE:no-target");

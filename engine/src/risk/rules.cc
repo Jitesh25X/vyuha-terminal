@@ -233,7 +233,7 @@ Outcome bracket_shape(const GateContext& ctx, const OrderDetails& o, const Instr
   // A pure quantity cut keeps the bracket's prices, which were judged when the entry was placed: the market
   // may since have moved through the stop or gone stale, and neither should block cutting the entry
   // (D-60 (9)). The tick check is skipped too, since a tick-size change in the master would refuse an
-  // unchanged stop. The sliced check in order_shape still runs: it reads only the quantity.
+  // unchanged stop. The sliced check in bracket_allowed still runs: it reads only the quantity.
   if (f.pure_cut) {
     return {};
   }
@@ -318,6 +318,39 @@ Outcome bracket_band(const GateContext& ctx, const OrderDetails& o, const Instru
   return {};
 }
 
+// Whether the order may carry its bracket at all, before the bracket's prices are looked at. Passes an order
+// without one.
+Outcome bracket_allowed(const OrderDetails& o, const InstrumentRef& i, const GateFacts& f) noexcept {
+  if (!o.bracket.has_value()) {
+    return {};
+  }
+  // A bracket on an order that is itself a bracket's leg: a leg has no legs of its own. First of the bracket
+  // checks, so it is the reason given. A pure cut of an order that somehow has both only reduces risk, so
+  // this never blocks it.
+  if (o.parent_id.has_value() && !f.pure_cut) {
+    return with_reason(reject(), RuleReason::kBracketOnLeg);
+  }
+  // D-60 (7): brackets only on opening orders; a close's legs would trade the other way and open a
+  // position. Before the bracket checks that follow, so it is the reason given. A modify's direction is the
+  // change's (D-59), so a cut reads as reducing; the entry was opening when the gate let its bracket through.
+  // A flip (long 10, sell 15) is opening as a whole order (D-38), so its bracket is accepted here (D-60
+  // (12)). Its legs must not cover the 10 that only close: phase 2's bracket manager sizes the legs on the
+  // opening part of the fills only (D-60 (13), GateDecision::flip_close_qty), which also covers a modified
+  // entry that has since become reducing.
+  if (!f.opening && !f.modify) {
+    return with_reason(reject(), RuleReason::kBracketReducing);
+  }
+  // D-58 (4): a bracket on an order the slicer would split, or on a slice. The slicer's own test, so the two
+  // can't disagree; the leg quantities of a sliced entry are M3 backlog. A bracketed order opens, so it is
+  // never cut as a close.
+  const std::int32_t cut = oms::FreezeSlicer::cut_size(i.segment != Segment::kEq, o.qty, i.lot_size,
+                                                       i.freeze_qty, /*reduces=*/false);
+  if (cut != 0 || o.slice.sliced() || o.slice_parent.has_value()) {
+    return with_reason(reject(cut, o.qty), RuleReason::kBracketSliced);
+  }
+  return {};
+}
+
 Outcome order_shape(const GateContext& ctx, const OrderDetails& o, const GateFacts& f) noexcept {
   const InstrumentRef* i = f.instrument;
   if (i == nullptr || i->lot_size <= 0 || i->tick_size <= Price{}) {
@@ -326,25 +359,8 @@ Outcome order_shape(const GateContext& ctx, const OrderDetails& o, const GateFac
   if (o.qty <= 0 || o.qty % i->lot_size != 0) {
     return reject(i->lot_size, o.qty);
   }
-  // D-60 (7): brackets only on opening orders; a close's legs would trade the other way and open a
-  // position. Before any other bracket check, so it is the reason given. A modify's direction is the change's
-  // (D-59), so a cut reads as reducing; the entry was opening when the gate let its bracket through.
-  // A flip (long 10, sell 15) is opening as a whole order (D-38), so its bracket is accepted here (D-60
-  // (12)). Its legs must not cover the 10 that only close: phase 2's bracket manager sizes the legs on the
-  // opening part of the fills only (D-60 (13), GateDecision::flip_close_qty), which also covers a modified
-  // entry that has since become reducing.
-  if (o.bracket.has_value() && !f.opening && !f.modify) {
-    return with_reason(reject(), RuleReason::kBracketReducing);
-  }
-  // D-58 (4): a bracket on an order the slicer would split, or on a slice. The slicer's own test, so the two
-  // can't disagree; the leg quantities of a sliced entry are M3 backlog. A bracketed order opens, so it is
-  // never cut as a close.
-  if (o.bracket.has_value()) {
-    const std::int32_t cut = oms::FreezeSlicer::cut_size(i->segment != Segment::kEq, o.qty, i->lot_size,
-                                                         i->freeze_qty, /*reduces=*/false);
-    if (cut != 0 || o.slice.sliced() || o.slice_parent.has_value()) {
-      return with_reason(reject(cut, o.qty), RuleReason::kBracketSliced);
-    }
+  if (const Outcome may = bracket_allowed(o, *i, f); may.verdict != Verdict::kPass) {
+    return may;
   }
   if (const Outcome frozen = freeze_size(*i, o.qty, f.sliced_parent, f.opening);
       frozen.verdict != Verdict::kPass) {

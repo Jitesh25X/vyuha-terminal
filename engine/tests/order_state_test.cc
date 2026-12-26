@@ -6,10 +6,12 @@
 #include <algorithm>
 #include <cstdint>
 #include <exception>  // rapidcheck's headers use std::exception_ptr without including it
+#include <functional>
 #include <map>
 #include <optional>
 #include <set>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -17,6 +19,7 @@
 #include <rapidcheck.h>
 
 #include "vyuha/core/clock.h"
+#include "vyuha/oms/freeze_slicer.h"
 #include "vyuha/oms/oms.h"
 
 namespace vyuha::oms {
@@ -1216,6 +1219,124 @@ TEST(OmsIntake, ADifferentBracketIsOrderDup) {
   EXPECT_EQ(w.oms.size(), 1U);
 }
 
+// Which fields of two orders differ, in declaration order. It names every field, so it stops compiling when
+// OrderDetails gets a new one: add it here, and to the cases of the test below.
+std::vector<bool> differing_fields(const OrderDetails& a, const OrderDetails& b) {
+  const auto fields = [](const OrderDetails& d) {
+    const auto& [id, parent_id, client_order_id, account_id, user_id, strategy_id, source, instrument_id,
+                 side, qty, order_type, product, validity, price, trigger_price, market_protection_millipct,
+                 tag, is_paper, created_at, slice, slice_parent, bracket] = d;
+    return std::tie(id, parent_id, client_order_id, account_id, user_id, strategy_id, source, instrument_id,
+                    side, qty, order_type, product, validity, price, trigger_price,
+                    market_protection_millipct, tag, is_paper, created_at, slice, slice_parent, bracket);
+  };
+  return std::apply(
+      [&](const auto&... x) {
+        return std::apply([&](const auto&... y) { return std::vector<bool>{!(x == y)...}; }, fields(b));
+      },
+      fields(a));
+}
+
+class OneId final : public IOrderIdSource {
+ public:
+  [[nodiscard]] Uuid next() noexcept override { return {}; }
+};
+
+// An order with every optional field set, so a case can change a value or drop it.
+OrderDetails full_order() {
+  OrderDetails d = order_of(10);
+  d.parent_id = Uuid{};
+  d.strategy_id = Uuid{};
+  d.trigger_price = Price::from_units(990'000);
+  d.market_protection_millipct = 2'000;
+  d.slice_parent = SliceParent{.qty = 100};
+  EXPECT_TRUE(d.slice_parent->client_order_id.assign("parent-1"));
+  d.bracket = Bracket{.stop_trigger = Price::from_units(970'000),
+                      .stop_price = Price::from_units(965'000),
+                      .target_price = Price::from_units(1'040'000)};
+  return d;
+}
+
+// NOLINTBEGIN(bugprone-unchecked-optional-access): full_order sets every optional
+TEST(SameRequest, EveryFieldButTheIdTheCreationTimeAndTheSliceIntentCounts) {
+  using Edit = void (*)(OrderDetails&);
+  const OrderDetails base = full_order();
+  ASSERT_TRUE(same_request(base, base));
+  std::vector<bool> covered(differing_fields(base, base).size(), false);
+  const auto expect = [&](const char* name, Edit edit, bool same) {
+    SCOPED_TRACE(name);
+    OrderDetails other = base;
+    edit(other);
+    EXPECT_EQ(same_request(base, other), same);
+    EXPECT_EQ(same_request(other, base), same);
+    EXPECT_TRUE(same_request(other, other));
+    const std::vector<bool> differ = differing_fields(base, other);
+    EXPECT_EQ(std::ranges::count(differ, true), 1);  // the case changes one field and no other
+    std::ranges::transform(covered, differ, covered.begin(), std::logical_or{});
+  };
+  const std::vector<std::pair<const char*, Edit>> part_of_the_request{
+      {"parent_id", [](OrderDetails& o) { o.parent_id->bytes.fill(9); }},
+      {"parent_id dropped", [](OrderDetails& o) { o.parent_id.reset(); }},
+      {"client_order_id", [](OrderDetails& o) { EXPECT_TRUE(o.client_order_id.assign("client-2")); }},
+      {"account_id", [](OrderDetails& o) { o.account_id.bytes.fill(9); }},
+      {"user_id", [](OrderDetails& o) { o.user_id.bytes.fill(9); }},
+      {"strategy_id", [](OrderDetails& o) { o.strategy_id->bytes.fill(9); }},
+      {"strategy_id dropped", [](OrderDetails& o) { o.strategy_id.reset(); }},
+      {"source", [](OrderDetails& o) { o.source = Source::kStrategy; }},
+      {"instrument_id", [](OrderDetails& o) { o.instrument_id = 7; }},
+      {"side", [](OrderDetails& o) { o.side = Side::kSell; }},
+      {"qty", [](OrderDetails& o) { o.qty = 11; }},
+      {"order_type", [](OrderDetails& o) { o.order_type = OrderType::kSl; }},
+      {"product", [](OrderDetails& o) { o.product = Product::kNrml; }},
+      {"validity", [](OrderDetails& o) { o.validity = Validity::kIoc; }},
+      {"price", [](OrderDetails& o) { o.price = Price::from_units(1); }},
+      {"price dropped", [](OrderDetails& o) { o.price.reset(); }},
+      {"trigger_price", [](OrderDetails& o) { o.trigger_price = Price::from_units(1); }},
+      {"trigger_price dropped", [](OrderDetails& o) { o.trigger_price.reset(); }},
+      {"market_protection", [](OrderDetails& o) { o.market_protection_millipct = 1; }},
+      {"market_protection dropped", [](OrderDetails& o) { o.market_protection_millipct.reset(); }},
+      {"tag", [](OrderDetails& o) { EXPECT_TRUE(o.tag.assign("other")); }},
+      {"is_paper", [](OrderDetails& o) { o.is_paper = kLiveOrder; }},
+      {"slice_parent id", [](OrderDetails& o) { o.slice_parent->id.bytes.fill(9); }},
+      {"slice_parent qty", [](OrderDetails& o) { o.slice_parent->qty = 1; }},
+      {"slice_parent client_order_id",
+       [](OrderDetails& o) { EXPECT_TRUE(o.slice_parent->client_order_id.assign("parent-2")); }},
+      {"slice_parent dropped", [](OrderDetails& o) { o.slice_parent.reset(); }},
+      {"bracket stop_trigger", [](OrderDetails& o) { o.bracket->stop_trigger = Price::from_units(1); }},
+      {"bracket stop_price", [](OrderDetails& o) { o.bracket->stop_price = Price::from_units(1); }},
+      {"bracket target_price", [](OrderDetails& o) { o.bracket->target_price = Price::from_units(1); }},
+      {"bracket dropped", [](OrderDetails& o) { o.bracket.reset(); }},
+  };
+  for (const auto& [name, edit] : part_of_the_request) {
+    expect(name, edit, false);
+  }
+  // A retry gets a new engine id and time, and the slicer's intent is the engine's own.
+  expect("id", [](OrderDetails& o) { o.id.bytes.fill(9); }, true);
+  expect("created_at", [](OrderDetails& o) { o.created_at = 123; }, true);
+  expect(
+      "slice",
+      [](OrderDetails& o) {
+        OneId ids;
+        std::vector<OrderDetails> child(1, order_of(1));
+        ASSERT_EQ(FreezeSlicer::slice(order_of(1), 1, ids, child), 1U);
+        o.slice = child[0].slice;  // only the slicer can make one
+      },
+      true);
+  EXPECT_EQ(std::ranges::count(covered, false), 0);  // and every field had its case
+}
+// NOLINTEND(bugprone-unchecked-optional-access)
+
+// FixedString compares by text: what an earlier, longer value left behind it doesn't make a request differ.
+TEST(SameRequest, LeftoverBytesInAFixedStringDontCount) {
+  const OrderDetails base = order_of(10);
+  OrderDetails other = base;
+  ASSERT_TRUE(other.client_order_id.assign("a-much-longer-client-order-id"));
+  ASSERT_TRUE(other.client_order_id.assign(base.client_order_id.view()));
+  ASSERT_TRUE(other.tag.assign("a-much-longer-tag"));
+  ASSERT_TRUE(other.tag.assign(base.tag.view()));
+  EXPECT_TRUE(same_request(base, other));
+}
+
 // Each bracket price is stored as numeric(18,4), like price and trigger_price.
 TEST(OmsIntake, ABracketPriceThatCantBeStoredIsRefused) {
   constexpr std::int64_t kPast = 1'000'000'000'000'000'000;  // 10^14 rupees: one unit past the column
@@ -1258,6 +1379,58 @@ TEST(OmsIntake, ARestoredOrderIsADuplicateToo) {
   ASSERT_TRUE(again.has_value());
   EXPECT_TRUE(again->existing);
   EXPECT_EQ(again->handle, *h);
+}
+
+// The bracket survives the restart as part of the request: the same one is the existing order, and any other
+// is ORDER_DUP, so a caller is never told that a stop it changed is in place.
+TEST(OmsIntake, ARestoredBracketedOrderIsTheSameRequestOnlyWithTheSameBracket) {
+  const auto with = [](const std::optional<Bracket>& bracket) {
+    OrderDetails d = order_of(10);
+    d.bracket = bracket;
+    return d;
+  };
+  const Price other = Price::from_units(960'000);
+  const Bracket legs{.stop_trigger = Price::from_units(970'000),
+                     .stop_price = Price::from_units(965'000),
+                     .target_price = Price::from_units(1'040'000)};
+  Bracket trigger = legs;
+  trigger.stop_trigger = other;
+  Bracket stop = legs;
+  stop.stop_price = other;
+  Bracket target = legs;
+  target.target_price = other;
+  Bracket no_stop_price = legs;
+  no_stop_price.stop_price.reset();
+  Bracket no_target = legs;
+  no_target.target_price.reset();
+  const std::vector<std::pair<const char*, std::optional<Bracket>>> brackets{
+      {"none", std::nullopt},        {"all three", legs},      {"stop_trigger", trigger},
+      {"stop_price", stop},          {"target_price", target}, {"no stop_price", no_stop_price},
+      {"no target_price", no_target}};
+  // Each restored in turn, and every one of them asked for again.
+  for (const auto& [restored_name, restored] : brackets) {
+    SCOPED_TRACE(std::string("restored: ") + restored_name);
+    Walked w;
+    const auto h = w.oms.restore({.details = with(restored), .status = kOpen, .seq = 3});
+    ASSERT_TRUE(h.has_value());
+    for (const auto& [asked_name, asked] : brackets) {
+      SCOPED_TRACE(std::string("asked: ") + asked_name);
+      OrderDetails retry = with(asked);
+      retry.id.bytes.fill(9);
+      retry.created_at = 123;
+      const auto taken = w.oms.intake(retry);
+      if (&asked_name == &restored_name) {
+        ASSERT_TRUE(taken.has_value());
+        EXPECT_TRUE(taken->existing);
+        EXPECT_EQ(taken->handle, *h);
+      } else {
+        ASSERT_FALSE(taken.has_value());
+        EXPECT_EQ(taken.error().code, ErrorCode::kOrderDup);
+      }
+    }
+    EXPECT_TRUE(w.sink.events.empty());
+    EXPECT_EQ(w.oms.size(), 1U);
+  }
 }
 
 TEST(OmsIntake, ManyClientIdsDontCollideInTheIndex) {
