@@ -75,6 +75,7 @@ enum class RuleReason : std::uint8_t {
   kFreezeUnknown,   // R-ORDER-SHAPE: an F&O contract with no freeze quantity, and more than one lot (D-51)
   kFreezeExceeded,  // R-ORDER-SHAPE: an F&O order above the largest size its freeze quantity allows (D-54)
   // Brackets (D-58 (4), (5)), all R-ORDER-SHAPE.
+  kBracketOnLeg,     // a bracket on an order that is itself a bracket's leg (parent_id set)
   kBracketSliced,    // a bracket on an order the freeze slicer would split
   kBracketReducing,  // a bracket on an order that doesn't open (D-60 (7))
   // A stop or target on the wrong side of the entry, a stop limit beyond its trigger, or a stop not beyond
@@ -118,19 +119,20 @@ inline constexpr std::string_view kTriggerSideReason = "R-TRIGGER-SIDE";
 inline constexpr std::string_view kTriggerBandReason = "R-TRIGGER-BAND";
 inline constexpr std::string_view kFreezeUnknownReason = "R-FREEZE-UNKNOWN";
 inline constexpr std::string_view kFreezeExceededReason = "R-FREEZE-EXCEEDED";
+inline constexpr std::string_view kBracketOnLegReason = "R-ORDER-SHAPE:bracket-on-leg";
 inline constexpr std::string_view kBracketSlicedReason = "R-ORDER-SHAPE:bracket-sliced";
 inline constexpr std::string_view kBracketReducingReason = "R-ORDER-SHAPE:bracket-reducing";
 inline constexpr std::string_view kBracketSideReason = "R-ORDER-SHAPE:bracket-side";
 inline constexpr std::string_view kBracketTickReason = "R-ORDER-SHAPE:bracket-tick";
 inline constexpr std::string_view kBracketBandReason = "R-ORDER-SHAPE:bracket-band";
-inline constexpr std::string_view kBracketTargetBandReason = "R-ORDER-SHAPE:bracket-target-band";
+inline constexpr std::string_view kBracketTargetBandReason = "R-ORDER-SHAPE:bracket-target";
 inline constexpr std::string_view kRewardRiskReason = "R-DISCIPLINE:reward-risk";
 inline constexpr std::string_view kNoBracketReason = "R-DISCIPLINE:no-bracket";
 inline constexpr std::string_view kNoTargetReason = "R-DISCIPLINE:no-target";
 
 // The order's reason code when it is refused, or a warning's. It's the rule's code, except for a result with
 // a reason of its own: R-DUP's full table, which needs an alert, R-FAT-FINGER's stop triggers, and the others
-// in RuleReason.
+// in RuleReason. Every one fits oms::OrderEventRecord::reason_code: risk_gate.cc doesn't compile otherwise.
 [[nodiscard]] std::string_view reason_text(const RuleResult& result) noexcept;
 
 // Worked out once per evaluation. instrument and account are null when the context doesn't know them.

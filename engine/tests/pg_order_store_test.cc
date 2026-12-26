@@ -259,10 +259,29 @@ TEST(PgOrderStore, ABracketIsStoredAndComesBack) {
   EXPECT_EQ((*loaded)[0].details.bracket, full.bracket);
   EXPECT_EQ((*loaded)[1].details.bracket, stop_only.bracket);
   EXPECT_FALSE((*loaded)[2].details.bracket.has_value());
+
+  // After the restart a retry of each is the order restored, and one with another's bracket is ORDER_DUP.
+  PgOrderEventWriter writer(db.url(), nullptr);
+  Oms oms(writer, clock, 8);
+  for (const RecoveredOrder& r : *loaded) {
+    ASSERT_TRUE(oms.restore(r).has_value());
+  }
+  const std::vector<OrderDetails> asked{full, stop_only, none};
+  for (std::size_t i = 0; i < asked.size(); ++i) {
+    SCOPED_TRACE(i);
+    const auto same = oms.intake(asked[i]);
+    ASSERT_TRUE(same.has_value());
+    EXPECT_TRUE(same->existing);
+    OrderDetails changed = asked[i];
+    changed.bracket = asked[(i + 1) % asked.size()].bracket;
+    const auto dup = oms.intake(changed);
+    ASSERT_FALSE(dup.has_value());
+    EXPECT_EQ(dup.error().code, ErrorCode::kOrderDup);
+  }
 }
 
 // A bracket that doesn't read as one (hand-edited, or a future shape) refuses recovery rather than coming
-// back without its stop.
+// back without its stop, or without a part this engine doesn't know (D-60 (4)).
 TEST(PgOrderStore, AnUnreadableBracketRefusesRecovery) {
   const std::string admin = admin_url();
   if (admin.empty()) {
@@ -278,15 +297,37 @@ TEST(PgOrderStore, AnUnreadableBracketRefusesRecovery) {
     ASSERT_TRUE(oms.apply(h, E::kRiskApprove));
     wait_written(writer, 2);
   }
-  for (const char* bad : {R"({"stop_trigger": "abc"})", R"({"stop_trigger": null})",
-                          R"({"target_price": "1.0"})", R"({"stop_trigger": 2470})"}) {
+  const auto load_with = [&](const char* bracket) {
     {
       pqxx::connection c(db.url());
       pqxx::work tx(c);
-      tx.exec("UPDATE \"order\" SET bracket = $1::jsonb", pqxx::params{std::string(bad)});
+      tx.exec("UPDATE \"order\" SET bracket = $1::jsonb", pqxx::params{std::string(bracket)});
       tx.commit();
     }
-    EXPECT_FALSE(load_open_orders(db.url()).has_value()) << bad;
+    return load_open_orders(db.url());
+  };
+  for (const char* bad :
+       {R"({"stop_trigger": "abc"})", R"({"stop_trigger": null})", R"({"target_price": "1.0"})",
+        R"({"stop_trigger": 2470})",
+        // Not an object.
+        R"(null)", R"("2470.0000")", R"(2470)", R"(["stop_trigger"])", R"([])", R"({})",
+        // A key that isn't one of the three, whatever its value.
+        R"({"stop_trigger": "2470.0000", "trail": "5.0000"})",
+        R"({"stop_trigger": "2470.0000", "trail": null})", R"({"stop_trigger": "2470.0000", "": "5.0000"})",
+        R"({"stop_trigger": "2470.0000", "Target_price": "2400.0000"})",
+        R"({"stop_trigger": "2470.0000", "stop_price": null, "target_price": "2400.0000",
+                              "legs": [{"stop_trigger": "2470.0000"}]})"}) {
+    const auto loaded = load_with(bad);
+    ASSERT_FALSE(loaded.has_value()) << bad;
+    EXPECT_EQ(loaded.error().code, ErrorCode::kOrderRecovery) << bad;
+    // The row was read and refused; the query itself didn't fail.
+    EXPECT_EQ(loaded.error().detail, "oms: an open order in Postgres can't be read") << bad;
+  }
+  // Only the shape was the matter: the three keys alone still load, with the optional ones null or absent.
+  for (const char* good : {R"({"stop_trigger": "2470.0000"})",
+                           R"({"stop_trigger": "2470.0000", "stop_price": null, "target_price": null})",
+                           R"({"stop_trigger": "2470.0000", "target_price": "2400.0000"})"}) {
+    EXPECT_TRUE(load_with(good).has_value()) << good;
   }
 }
 
