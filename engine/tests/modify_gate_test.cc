@@ -6,7 +6,9 @@
 #include <cstdint>
 #include <exception>  // rapidcheck's headers use std::exception_ptr without including it
 #include <optional>
+#include <string>
 #include <string_view>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -446,6 +448,298 @@ TEST(ModifyGate, ACutUnderAKillIsStillCheckedForAFreezeQtyBelowIt) {
   d.ctx.kill.block(KillSwitch::Scope::kDesk);
   ModDesk::expect_refused(d.modify(o, {.qty = 25}), RuleCode::kOrderShape);
   EXPECT_TRUE(d.modify(o, {.qty = 15}).approved.has_value());
+}
+
+// ---- a pure quantity cut skips all of R-FAT-FINGER (D-61) ----
+
+constexpr Price paise(std::int64_t p) { return Price::from_paise(p); }
+
+// A resting order, bracketed or not, and what the market did to it after it was placed. Prices are given for
+// a buy; a sell is the mirror about 100, the LTP the order was placed at.
+struct CutCase {
+  std::string_view name;
+  oms::OrderType type{oms::OrderType::kLimit};
+  std::optional<Price> price = std::nullopt;
+  std::optional<Price> trigger = std::nullopt;
+  std::optional<Price> ltp = std::nullopt;  // the fresh LTP now; empty: the last one has gone stale
+  std::optional<Price> lower = std::nullopt;
+  std::optional<Price> upper = std::nullopt;
+  bool live{false};
+  // Why the same order is refused when it is checked in full. A bracketed one can meet the bracket's own
+  // price checks first (rule 9).
+  std::string_view reason;
+  std::string_view bracketed_reason;
+};
+
+constexpr std::string_view kFatFingerText = "R-FAT-FINGER";
+constexpr std::string_view kBracketBandText = "R-ORDER-SHAPE:bracket-band";
+
+constexpr std::array<CutCase, 9> kCutCases{{
+    {.name = "LIMIT, stale LTP",
+     .price = rupees(100),
+     .lower = rupees(90),
+     .upper = rupees(110),
+     .reason = kFatFingerText,
+     .bracketed_reason = kBracketBandText},
+    {.name = "SL, stale LTP",
+     .type = oms::OrderType::kSl,
+     .price = rupees(102),
+     .trigger = rupees(101),
+     .lower = rupees(90),
+     .upper = rupees(110),
+     .reason = kFatFingerText,
+     .bracketed_reason = kBracketBandText},
+    {.name = "LIMIT more than fat_finger_pct from a fresh LTP",
+     .price = rupees(100),
+     .ltp = rupees(108),
+     .lower = rupees(90),
+     .upper = rupees(110),
+     .reason = kFatFingerText,
+     .bracketed_reason = kBracketBandText},
+    {.name = "SL trigger more than fat_finger_pct from a fresh LTP",
+     .type = oms::OrderType::kSl,
+     .price = rupees(102),
+     .trigger = rupees(101),
+     .ltp = rupees(95),
+     .lower = rupees(90),
+     .upper = rupees(110),
+     .reason = kFatFingerText,
+     .bracketed_reason = kFatFingerText},
+    {.name = "SL, the market past its trigger",
+     .type = oms::OrderType::kSl,
+     .price = rupees(102),
+     .trigger = rupees(101),
+     .ltp = paise(10'150),
+     .lower = rupees(90),
+     .upper = rupees(110),
+     .reason = kTriggerSideReason,
+     .bracketed_reason = kTriggerSideReason},
+    {.name = "SL-M, the market past its trigger",
+     .type = oms::OrderType::kSlM,
+     .trigger = rupees(101),
+     .ltp = paise(10'150),
+     .lower = rupees(90),
+     .upper = rupees(110),
+     .reason = kTriggerSideReason,
+     .bracketed_reason = kTriggerSideReason},
+    {.name = "LIMIT outside a moved circuit band",
+     .price = rupees(100),
+     .ltp = rupees(98),
+     .lower = rupees(80),
+     .upper = rupees(99),
+     .reason = kFatFingerText,
+     .bracketed_reason = kFatFingerText},
+    {.name = "SL trigger outside a moved circuit band",
+     .type = oms::OrderType::kSl,
+     .price = rupees(102),
+     .trigger = rupees(101),
+     .ltp = rupees(100),
+     .lower = rupees(80),
+     .upper = paise(10'050),
+     .reason = kTriggerBandReason,
+     .bracketed_reason = kTriggerBandReason},
+    {.name = "a live LIMIT with no known circuit band",
+     .price = rupees(100),
+     .ltp = rupees(100),
+     .live = true,
+     .reason = kFatFingerText,
+     .bracketed_reason = kFatFingerText},
+}};
+
+std::optional<Price> mirrored(std::optional<Price> p, Side side) {
+  return p.has_value() && side == Side::kSell ? std::optional{rupees(200) - *p} : p;
+}
+
+OrderDetails cut_order(const ModDesk& d, const CutCase& c, Side side, bool bracketed) {
+  OrderDetails o = c.live ? d.live_order() : d.order();  // 10 of the equity
+  o.side = side;
+  o.order_type = c.type;
+  o.price = mirrored(c.price, side);
+  o.trigger_price = mirrored(c.trigger, side);
+  if (bracketed) {
+    o.bracket = oms::Bracket{.stop_trigger = *mirrored(rupees(97), side),
+                             .target_price = mirrored(rupees(104), side)};
+  }
+  return o;
+}
+
+// The market as the case has it now.
+void move_market(ModDesk& d, const CutCase& c, Side side) {
+  InstrumentRef i = *d.instruments.find(kEquity);
+  const bool buy = side == Side::kBuy;
+  i.lower_circuit = mirrored(buy ? c.lower : c.upper, side);
+  i.upper_circuit = mirrored(buy ? c.upper : c.lower, side);
+  ASSERT_TRUE(d.instruments.put(kEquity, i));
+  d.clock.advance(kLtpMaxAge + 1);
+  d.restamp_marks();
+  d.refresh_margin();
+  if (c.ltp.has_value()) {
+    d.tick(kEquity, *mirrored(c.ltp, side), d.clock.monotonic());
+  }
+}
+
+std::string_view refusal(const std::optional<RuleResult>& rejection) {
+  return rejection.has_value() ? reason_text(*rejection) : std::string_view{"approved"};
+}
+
+class PureCut : public testing::TestWithParam<std::tuple<std::size_t, Side, bool>> {
+ protected:
+  void SetUp() override {
+    SCOPED_TRACE(test_case().name);
+    order_ = desk_.working(cut_order(desk_, test_case(), side(), bracketed()));
+    move_market(desk_, test_case(), side());
+  }
+  [[nodiscard]] static const CutCase& test_case() { return kCutCases.at(std::get<0>(GetParam())); }
+  [[nodiscard]] static Side side() { return std::get<1>(GetParam()); }
+  [[nodiscard]] static bool bracketed() { return std::get<2>(GetParam()); }
+  [[nodiscard]] static std::string_view reason() {
+    return bracketed() ? test_case().bracketed_reason : test_case().reason;
+  }
+  ModDesk& desk() { return desk_; }
+  [[nodiscard]] const oms::Order& order() const { return order_; }
+
+ private:
+  ModDesk desk_;
+  oms::Order order_{.details = desk_.order()};  // SetUp replaces it
+};
+
+TEST_P(PureCut, IsApprovedWithNoWarningWhateverTheMarketDid) {
+  SCOPED_TRACE(test_case().name);
+  const ModifyDecision cut = desk().modify(order(), {.qty = 4});
+  EXPECT_EQ(refusal(cut.rejection), "approved");
+  EXPECT_TRUE(cut.approved.has_value());
+  EXPECT_EQ(cut.warning_count, 0U);
+}
+
+TEST_P(PureCut, TheSameCutNamingTheOrdersOwnPriceOrTriggerIsCheckedInFull) {
+  SCOPED_TRACE(test_case().name);
+  if (order().details.price.has_value()) {
+    const ModifyDecision priced = desk().modify(order(), {.qty = 4, .price = order().details.price});
+    EXPECT_EQ(refusal(priced.rejection), reason());
+  }
+  if (order().details.trigger_price.has_value()) {
+    const ModifyDecision triggered =
+        desk().modify(order(), {.qty = 4, .trigger = order().details.trigger_price});
+    EXPECT_EQ(refusal(triggered.rejection), reason());
+  }
+}
+
+TEST_P(PureCut, ARaiseAndANewOrderAreCheckedInFull) {
+  SCOPED_TRACE(test_case().name);
+  EXPECT_EQ(refusal(desk().modify(order(), {.qty = 12}).rejection), reason());
+  EXPECT_EQ(refusal(desk().gate.evaluate(desk().ctx, order().details).rejection), reason());
+}
+
+INSTANTIATE_TEST_SUITE_P(ModifyGate, PureCut,
+                         testing::Combine(testing::Range(std::size_t{0}, kCutCases.size()),
+                                          testing::Values(Side::kBuy, Side::kSell), testing::Bool()),
+                         [](const testing::TestParamInfo<PureCut::ParamType>& info) {
+                           return "Case" + std::to_string(std::get<0>(info.param)) +
+                                  (std::get<1>(info.param) == Side::kBuy ? "Buy" : "Sell") +
+                                  (std::get<2>(info.param) ? "Bracketed" : "Plain");
+                         });
+
+TEST(PureCutGate, AnInstrumentThatNeverTickedDoesNotBlockACut) {
+  constexpr std::int64_t kNeverTicked = 30;
+  ModDesk d;
+  ASSERT_TRUE(d.instruments.put(kNeverTicked, *d.instruments.find(kEquity)));
+  OrderDetails details = d.buy(10);
+  details.instrument_id = kNeverTicked;
+  const oms::Order o = d.working(details);
+  EXPECT_EQ(refusal(d.modify(o, {.qty = 4}).rejection), "approved");
+  EXPECT_EQ(refusal(d.modify(o, {.qty = 4, .price = rupees(100)}).rejection), kFatFingerText);
+}
+
+TEST(PureCutGate, ASoftFatFingerLimitDoesNotWarnOnACut) {
+  ModDesk d;
+  d.clear_limits(LimitKey::kFatFingerPct);
+  d.limit(LimitKey::kFatFingerPct, 5 * kFromScale, LimitScope::kDesk, false);
+  const oms::Order o = d.working(d.buy(10));
+  d.tick(kEquity, rupees(108), d.clock.monotonic());
+  const ModifyDecision cut = d.modify(o, {.qty = 4});
+  ASSERT_TRUE(cut.approved.has_value()) << refusal(cut.rejection);
+  EXPECT_EQ(cut.warning_count, 0U);
+  const ModifyDecision priced = d.modify(o, {.qty = 4, .price = rupees(100)});
+  ASSERT_TRUE(priced.approved.has_value()) << refusal(priced.rejection);
+  ASSERT_EQ(priced.warning_count, 1U);
+  EXPECT_EQ(priced.warning_list().front().code, RuleCode::kFatFinger);
+}
+
+TEST(PureCutGate, EveryOtherRuleStillAppliesToACutOnAStaleLtp) {
+  ModDesk d;
+  const oms::Order option = d.working(d.option_order(Side::kBuy, 130, false));  // two lots of 65
+  const oms::Order equity = d.working(d.buy(10));
+  const oms::Order live = d.working(d.live_order());
+  d.clock.advance(kLtpMaxAge + 1);
+  EXPECT_EQ(refusal(d.modify(option, {.qty = 100}).rejection), "R-ORDER-SHAPE");  // not a lot multiple
+  EXPECT_EQ(refusal(d.modify(option, {.qty = 65}).rejection), "approved");
+  // The value limit, tightened after the order was placed: 5 at 100 is over it, 4 is not.
+  d.clear_limits(LimitKey::kMaxOrderValue);
+  d.limit(LimitKey::kMaxOrderValue, rupees(400).units());
+  EXPECT_EQ(refusal(d.modify(equity, {.qty = 5}).rejection), "R-ORDER-VALUE");
+  EXPECT_EQ(refusal(d.modify(equity, {.qty = 4}).rejection), "approved");
+  d.ctx.accounts.find(kAccount)->session_connected = false;
+  EXPECT_EQ(refusal(d.modify(live, {.qty = 4}).rejection), "R-SESSION");
+}
+
+// Today's behaviour, not a ruling: R-ORDER-VALUE (rule 11) values a MARKET order at a fresh LTP and an SL-M
+// at the higher of its trigger and a fresh LTP, so with a stale LTP it refuses even a pure cut of either,
+// which D-61 lets past R-FAT-FINGER only. Whether a cut should skip that too is an open question for the
+// owner; change this test with the answer.
+TEST(PureCutGate, ACutOfAMarketOrSlMOrderOnAStaleLtpIsStillRefusedByOrderValue) {
+  ModDesk d;
+  for (const oms::OrderType type : {oms::OrderType::kMarket, oms::OrderType::kSlM}) {
+    for (const Side side : {Side::kBuy, Side::kSell}) {
+      SCOPED_TRACE(testing::Message()
+                   << "type " << static_cast<int>(type) << ", side " << static_cast<int>(side));
+      OrderDetails details = d.buy(10);
+      details.side = side;
+      details.order_type = type;
+      details.price.reset();
+      if (type == oms::OrderType::kSlM) {
+        details.trigger_price = mirrored(rupees(101), side);
+      }
+      const oms::Order o = d.working(details);
+      d.tick(kEquity, rupees(100), d.clock.monotonic());
+      EXPECT_EQ(refusal(d.modify(o, {.qty = 4}).rejection), "approved");
+      d.clock.advance(kLtpMaxAge + 1);
+      EXPECT_EQ(refusal(d.modify(o, {.qty = 4}).rejection), "R-ORDER-VALUE");
+    }
+  }
+}
+
+// Whatever the order, the market and the band: a pure cut never hears from R-FAT-FINGER, and it is approved
+// whenever nothing else is wrong with it.
+RC_GTEST_PROP(PureCutGate, NeverRefusedOrWarnedByFatFinger, ()) {
+  ModDesk d;
+  const Side side = *rc::gen::element(Side::kBuy, Side::kSell);
+  const bool stop = *rc::gen::arbitrary<bool>();
+  const bool hard = *rc::gen::arbitrary<bool>();
+  const bool stale = *rc::gen::arbitrary<bool>();
+  const auto ltp = *rc::gen::inRange<std::int64_t>(1, 400);
+  const auto lower = *rc::gen::inRange<std::int64_t>(1, 200);
+  const bool band = *rc::gen::arbitrary<bool>();
+  const auto qty = *rc::gen::inRange<std::int32_t>(1, 10);
+  d.clear_limits(LimitKey::kFatFingerPct);
+  d.limit(LimitKey::kFatFingerPct, 5 * kFromScale, LimitScope::kDesk, hard);
+  OrderDetails details = *rc::gen::arbitrary<bool>() ? d.live_order() : d.order();
+  details.side = side;
+  if (stop) {
+    details.order_type = oms::OrderType::kSl;
+    details.trigger_price = mirrored(rupees(99), side);
+  }
+  const oms::Order o = d.working(details);
+  InstrumentRef i = *d.instruments.find(kEquity);
+  i.lower_circuit = band ? std::optional{rupees(lower)} : std::nullopt;
+  i.upper_circuit = band ? std::optional{rupees(lower + 20)} : std::nullopt;
+  RC_ASSERT(d.instruments.put(kEquity, i));
+  d.tick(kEquity, rupees(ltp), d.clock.monotonic());
+  if (stale) {
+    d.clock.advance(kLtpMaxAge + 1);
+  }
+  const ModifyDecision cut = d.modify(o, {.qty = qty});
+  RC_ASSERT(cut.approved.has_value());
+  RC_ASSERT(cut.warning_count == 0U);
 }
 
 // ---- what a modify must be before the rules look at it ----

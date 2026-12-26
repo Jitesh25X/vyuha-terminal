@@ -149,7 +149,8 @@ struct GateFacts {
   // carry a bracket was settled when it was placed (D-60 (7)).
   bool modify{false};
   // A modify that only cuts the quantity, with no price or trigger in the request (the R-KILL exemption's
-  // test): the bracket's prices were judged when the entry was placed, so they aren't again (D-60 (9)).
+  // test): the bracket's prices were judged when the entry was placed, so they aren't again (D-60 (9)), nor
+  // are the order's own: R-FAT-FINGER passes it (D-61).
   bool pure_cut{false};
 };
 
@@ -253,6 +254,10 @@ class RiskGate {
   //    token through the same two-phase on_approved as an order, and only on approval.
   //  - Rules 14-22 see the whole post-modify order (an upper bound, so never weaker than a new order of that
   //    size); the shape, fat-finger, value and freeze rules see the new qty, price and trigger.
+  //  - A pure cut (a smaller qty, no price or trigger in the request) skips R-KILL (D-59) and passes
+  //    R-FAT-FINGER whatever the LTP, trigger or circuit band (D-61); a bracketed entry's bracket price
+  //    checks are skipped too (D-60 (9)). A cut that names a price or trigger, even an unchanged one, gets
+  //    none of this.
   // A modify that asks for nothing, for a qty at or below what has filled, or for an order that has ended,
   // is refused R-ORDER-SHAPE. The approval is spent by OrderRouter::modify; one approved here for an order
   // that can't be modified is refused there.
@@ -289,7 +294,9 @@ class RiskGate {
     bool parent_check{false};
     bool modify{false};
     // A modify that only cuts the quantity, with no price or trigger in the request (D-59): R-KILL doesn't
-    // apply, as a cut can only reduce risk. Anything else, a cut with a price included, stays refused.
+    // apply, as a cut can only reduce the order's own size, and R-FAT-FINGER passes it (D-61, through
+    // GateFacts::pure_cut). Anything else, a cut with a price included, stays refused under a kill and is
+    // checked in full by R-FAT-FINGER.
     bool pure_cut{false};
   };
   [[nodiscard]] static constexpr bool skipped(const Mode& mode, RuleCode code) noexcept {
