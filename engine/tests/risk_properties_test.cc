@@ -13,6 +13,7 @@
 #include <exception>  // rapidcheck's headers use std::exception_ptr without including it
 #include <limits>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -332,100 +333,154 @@ std::int64_t uncovered_units(const std::vector<Holding>& book, bool put) {
   return shorts - flow;
 }
 
-// NOLINTBEGIN(readability-function-cognitive-complexity): one property, and its generator is the point
+// Options of one kind at two expiries and two lot sizes, futures at three expiries and two lot sizes, all
+// with nothing held.
+std::vector<Holding> empty_book(ScopeDesk& d, bool put) {
+  InstrumentRef at_near = *d.instruments.find(kHedgeFut25);
+  at_near.expires_at = d.instruments.find(kOption)->expires_at;
+  RC_ASSERT(d.instruments.put(kFutAtNear, at_near));  // banded like the fixture's other derivatives
+  d.tick(kFutAtNear, rupees(100));
+  InstrumentRef put75 = *d.instruments.find(kPutOption);
+  put75.lot_size = 75;
+  RC_ASSERT(d.instruments.put(kPut75, put75));
+  d.tick(kPut75, rupees(100));
+  std::vector<Holding> book;
+  const std::array<std::int64_t, 3> options = put ? std::array<std::int64_t, 3>{kPutOption, kPut75, kFarPut}
+                                                  : std::array<std::int64_t, 3>{kOption, kCall75, kCallFar};
+  for (const std::int64_t id : {options[0], options[1], options[2], kFutAtNear, kHedgeFut, kHedgeFutNear}) {
+    const InstrumentRef& ref = *d.instruments.find(id);
+    book.push_back(
+        {.id = id, .option = ref.segment == Segment::kOpt, .lot = ref.lot_size, .expiry = ref.expires_at});
+  }
+  return book;
+}
+
+// Puts what the test's book says into the desk's.
+void hold_all(ScopeDesk& d, const std::vector<Holding>& book) {
+  for (const Holding& h : book) {
+    d.mark(h.id, rupees(100));
+    if (h.net != 0) {
+      d.fill(h.net > 0 ? Side::kBuy : Side::kSell, std::abs(h.net), rupees(100), h.id);
+    }
+    if (h.working_buy > 0) {
+      RC_ASSERT(d.sb.add_working(d.who(), h.id, Side::kBuy, h.working_buy));
+    }
+    if (h.working_sell > 0) {
+      RC_ASSERT(d.sb.add_working(d.who(), h.id, Side::kSell, h.working_sell));
+    }
+  }
+}
+
+// The property, for one order on one book. Whether it leaves more bare, and so was refused.
+bool judge_uncover(ScopeDesk& d, const std::vector<Holding>& book, bool put, std::size_t pick, int order_lots,
+                   bool buy) {
+  const Holding& target = book[pick];
+  const std::int64_t qty = order_lots * target.lot;
+  const std::int64_t before = uncovered_units(book, put);
+  std::vector<Holding> after_book = book;
+  Holding& after = after_book[pick];
+  if (target.option) {
+    after.net -= qty;  // a long option sold
+  } else if (buy == put) {
+    // The order is on the closing side of the cover the future gives (a sell of a long for calls, a buy of
+    // a short for puts) and takes away up to what it gives, which already leaves out the working orders.
+    const std::int64_t taken = std::min(future_gives(after, put), qty);
+    after.net += put ? taken : -taken;
+  }
+  const std::int64_t later = uncovered_units(after_book, put);
+  OrderDetails o = d.order();
+  o.instrument_id = target.id;
+  o.side = buy ? Side::kBuy : Side::kSell;
+  o.qty = static_cast<std::int32_t>(qty);
+  const GateDecision out = d.run_all(o);
+  const bool uncovering = out.rejection.has_value() && out.rejection->reason == RuleReason::kUncover;
+  RC_CLASSIFY(later > before, "leaves more bare");
+  RC_CLASSIFY(later <= before && before > 0, "no worse, though a short was bare already");
+  RC_CLASSIFY(!target.option, "a future");
+  RC_ASSERT(uncovering == (later > before));
+  if (uncovering) {
+    RC_ASSERT(out.rejection->code == RuleCode::kShortOpt);
+    RC_ASSERT(reason_text(*out.rejection) == "R-SHORT-OPT-UNCOVER");
+    // A refusal leaves no state behind: the same order again is refused the same way.
+    RC_ASSERT(d.ctx.dup.count == 0);
+    const GateDecision again = d.run_all(o);
+    RC_ASSERT(again.rejection.has_value() && again.rejection->reason == RuleReason::kUncover);
+  } else {
+    RC_ASSERT(out.approved.has_value());
+  }
+  return uncovering;
+}
+
+// Any book, and an order that reduces a long option of the kind or trades a future either way.
+bool any_uncover_case(bool put) {
+  ScopeDesk d;
+  std::vector<Holding> book = empty_book(d, put);
+  for (Holding& h : book) {
+    const int lots = *rc::gen::inRange<int>(-3, 4);
+    const int work_lots = *rc::gen::inRange<int>(0, 3);
+    const bool work_buy = *rc::gen::arbitrary<bool>();
+    h.net = lots * h.lot;
+    (work_buy ? h.working_buy : h.working_sell) = work_lots * h.lot;
+  }
+  hold_all(d, book);
+  // An order that reduces a long option of the kind, or any order on a future (a flip included).
+  std::vector<std::size_t> candidates;
+  for (std::size_t i = 0; i < book.size(); ++i) {
+    const Holding& h = book[i];
+    if (!h.option || h.net - h.working_sell >= h.lot) {
+      candidates.push_back(i);
+    }
+  }
+  RC_PRE(!candidates.empty());
+  const std::size_t pick = candidates.at(*rc::gen::inRange<std::size_t>(0, candidates.size()));
+  const Holding& target = book[pick];
+  // A long option is sold in whole lots up to what its working sells leave, so the order reduces and
+  // doesn't flip; a future is traded either way in any amount.
+  const auto max_lots = static_cast<int>(target.option ? (target.net - target.working_sell) / target.lot : 3);
+  const int order_lots = *rc::gen::inRange<int>(1, max_lots + 1);
+  const bool buy = target.option ? false : *rc::gen::arbitrary<bool>();
+  return judge_uncover(d, book, put, pick, order_lots, buy);
+}
+
+// A short with one holding that can cover it and nothing to spare, and an order that takes some of that cover
+// away: always refused.
+bool certain_uncover_case(bool put) {
+  ScopeDesk d;
+  std::vector<Holding> book = empty_book(d, put);
+  std::vector<std::pair<std::size_t, std::size_t>> pairs;  // a short, and what can cover it
+  for (std::size_t s = 0; s < book.size(); ++s) {
+    for (std::size_t c = 0; c < book.size(); ++c) {
+      const bool covers =
+          book[c].option ? book[c].expiry == book[s].expiry : book[c].expiry >= book[s].expiry;
+      if (book[s].option && c != s && covers) {
+        pairs.emplace_back(s, c);
+      }
+    }
+  }
+  const auto [s, c] = pairs.at(*rc::gen::inRange<std::size_t>(0, pairs.size()));
+  Holding& cover = book[c];
+  Holding& bare = book[s];
+  const int cover_lots = *rc::gen::inRange<int>(1, 4);
+  const std::int64_t units = cover_lots * cover.lot;
+  const bool short_future = put && !cover.option;  // covers a put; a call is covered by a long one
+  cover.net = short_future ? -units : units;
+  const std::int64_t at_least = (units + bare.lot - 1) / bare.lot;  // lots, so none of the cover is spare
+  bare.net = -(at_least + *rc::gen::inRange<int>(0, 3)) * bare.lot;
+  hold_all(d, book);
+  return judge_uncover(d, book, put, c, *rc::gen::inRange<int>(1, cover_lots + 1), short_future);
+}
+
 void uncover_property(bool put) {
   std::int64_t refused_count = 0;
   std::int64_t passed_count = 0;
-  const bool ok = rc::check([&] {
-    ScopeDesk d;
-    InstrumentRef at_near = *d.instruments.find(kHedgeFut25);
-    at_near.expires_at = d.instruments.find(kOption)->expires_at;
-    RC_ASSERT(d.instruments.put(kFutAtNear, at_near));  // banded like the fixture's other derivatives
-    d.tick(kFutAtNear, rupees(100));
-    InstrumentRef put75 = *d.instruments.find(kPutOption);
-    put75.lot_size = 75;
-    RC_ASSERT(d.instruments.put(kPut75, put75));
-    d.tick(kPut75, rupees(100));
-    // Options of one kind at two expiries and two lot sizes, futures at three expiries and two lot sizes.
-    std::vector<Holding> book;
-    const std::array<std::int64_t, 3> options = put ? std::array<std::int64_t, 3>{kPutOption, kPut75, kFarPut}
-                                                    : std::array<std::int64_t, 3>{kOption, kCall75, kCallFar};
-    for (const std::int64_t id : {options[0], options[1], options[2], kFutAtNear, kHedgeFut, kHedgeFutNear}) {
-      const InstrumentRef& ref = *d.instruments.find(id);
-      book.push_back(
-          {.id = id, .option = ref.segment == Segment::kOpt, .lot = ref.lot_size, .expiry = ref.expires_at});
-    }
-    for (Holding& h : book) {
-      const int lots = *rc::gen::inRange<int>(-3, 4);
-      const int work_lots = *rc::gen::inRange<int>(0, 3);
-      const bool work_buy = *rc::gen::arbitrary<bool>();
-      h.net = lots * h.lot;
-      (work_buy ? h.working_buy : h.working_sell) = work_lots * h.lot;
-      d.mark(h.id, rupees(100));
-      if (h.net != 0) {
-        d.fill(h.net > 0 ? Side::kBuy : Side::kSell, std::abs(h.net), rupees(100), h.id);
-      }
-      if (h.working_buy > 0) {
-        RC_ASSERT(d.sb.add_working(d.who(), h.id, Side::kBuy, h.working_buy));
-      }
-      if (h.working_sell > 0) {
-        RC_ASSERT(d.sb.add_working(d.who(), h.id, Side::kSell, h.working_sell));
-      }
-    }
-    // An order that reduces a long option of the kind, or any order on a future (a flip included).
-    std::vector<std::size_t> candidates;
-    for (std::size_t i = 0; i < book.size(); ++i) {
-      const Holding& h = book[i];
-      if (!h.option || h.net - h.working_sell >= h.lot) {
-        candidates.push_back(i);
-      }
-    }
-    RC_PRE(!candidates.empty());
-    const std::size_t pick = candidates.at(*rc::gen::inRange<std::size_t>(0, candidates.size()));
-    const Holding& target = book[pick];
-    // A long option is sold in whole lots up to what its working sells leave, so the order reduces and
-    // doesn't flip; a future is traded either way in any amount.
-    const auto max_lots =
-        static_cast<int>(target.option ? (target.net - target.working_sell) / target.lot : 3);
-    const int order_lots = *rc::gen::inRange<int>(1, max_lots + 1);
-    const bool buy = target.option ? false : *rc::gen::arbitrary<bool>();
-    const std::int64_t qty = order_lots * target.lot;
-    const std::int64_t before = uncovered_units(book, put);
-    std::vector<Holding> after_book = book;
-    Holding& after = after_book[pick];
-    if (target.option) {
-      after.net -= qty;  // a long option sold
-    } else if (buy == put) {
-      // The order is on the closing side of the cover the future gives (a sell of a long for calls, a buy of
-      // a short for puts) and takes away up to what it gives, which already leaves out the working orders.
-      const std::int64_t taken = std::min(future_gives(after, put), qty);
-      after.net += put ? taken : -taken;
-    }
-    const std::int64_t later = uncovered_units(after_book, put);
-    OrderDetails o = d.order();
-    o.instrument_id = target.id;
-    o.side = buy ? Side::kBuy : Side::kSell;
-    o.qty = static_cast<std::int32_t>(qty);
-    const GateDecision out = d.run_all(o);
-    const bool uncovering = out.rejection.has_value() && out.rejection->reason == RuleReason::kUncover;
-    RC_CLASSIFY(later > before, "leaves more bare");
-    RC_CLASSIFY(later <= before && before > 0, "no worse, though a short was bare already");
-    RC_CLASSIFY(!target.option, "a future");
-    RC_ASSERT(uncovering == (later > before));
-    if (uncovering) {
-      RC_ASSERT(out.rejection->code == RuleCode::kShortOpt);
-      RC_ASSERT(reason_text(*out.rejection) == "R-SHORT-OPT-UNCOVER");
-      // A refusal leaves no state behind: the same order again is refused the same way.
-      RC_ASSERT(d.ctx.dup.count == 0);
-      const GateDecision again = d.run_all(o);
-      RC_ASSERT(again.rejection.has_value() && again.rejection->reason == RuleReason::kUncover);
-      ++refused_count;
-    } else {
-      RC_ASSERT(out.approved.has_value());
-      ++passed_count;
-    }
-  });
-  EXPECT_TRUE(ok);
+  const auto count = [&](bool refused) { ++(refused ? refused_count : passed_count); };
+  EXPECT_TRUE(rc::check("any book", [&] { count(any_uncover_case(put)); }));
+  // A rare seed (2541, for calls) never leaves more bare in the cases above, so these always do.
+  EXPECT_TRUE(rc::check("a short that loses cover it needs", [&] {
+    const bool refused = certain_uncover_case(put);
+    RC_ASSERT(refused);
+    count(refused);
+  }));
   EXPECT_GT(refused_count, 0);
   EXPECT_GT(passed_count, 0);
 }
@@ -440,7 +495,6 @@ TEST(RiskProperties,
   uncover_property(true);
 }
 
-// NOLINTEND(readability-function-cognitive-complexity)
 }  // namespace
 }  // namespace vyuha::risk
 // NOLINTEND(bugprone-unchecked-optional-access)

@@ -587,6 +587,15 @@ namespace {
 [[nodiscard]] std::string_view modify_expiry(std::string_view order_reason) noexcept {
   return order_reason == kExpiredAfterPause ? kModifyExpiredAfterPause : kModifyExpiredInQueue;
 }
+
+// NOLINTNEXTLINE(bugprone-exception-escape): only the logger could throw, as in modify()
+void log_answered(const Order& order) noexcept {
+  if (quill::Logger* logger = log::engine(); logger != nullptr) {
+    const auto id = order.details.id.to_chars();
+    LOG_WARNING(logger, "a modify was dropped unsent: order={} already has an answer for it",
+                std::string_view(id.data(), id.size()));
+  }
+}
 }  // namespace
 
 // A modify held while its order was SENT: records its request once the order is OPEN (D-47). False if it
@@ -628,6 +637,28 @@ bool OrderRouter::record_held(PendingModify& mod, Nanos now) noexcept {
   return true;
 }
 
+// No modify out: the OMS has taken an answer for this one before it was sent (a late or repeated one, or
+// recover()'s), so the order is no longer what the gate judged. Dropped, with nothing more to record. A fill
+// or a cancel leaves modify_out set. False, changing nothing, if there is no such answer.
+//
+// It counts as answered only if nothing else had already stopped it. A withdrawal under way and an order that
+// is ending or has ended are asked first, because they would have stopped it answered or not, and a cancel
+// must not look like a lost race. Queue age isn't: there is no request left out to expire, and the answer is
+// why.
+bool OrderRouter::drop_if_answered(PendingModify& mod) noexcept {
+  const Order& order = oms_->order(mod.handle);
+  if (mod.sent || !mod.recorded || order.modify_out) {
+    return false;
+  }
+  const bool only_answered = mod.withdraw.empty() && !ending(mod.handle);
+  withdraw_modify(mod, kModifyWithdrawn);
+  if (only_answered) {
+    ++modifies_answered_unsent_;
+    log_answered(order);
+  }
+  return true;
+}
+
 bool OrderRouter::advance_modify(PendingModify& mod, Nanos now) noexcept {
   const Order& order = oms_->order(mod.handle);
   if (mod.sent) {  // the answer comes through the OMS's events
@@ -641,11 +672,10 @@ bool OrderRouter::advance_modify(PendingModify& mod, Nanos now) noexcept {
   if (!mod.recorded && !record_held(mod, now)) {
     return true;  // dropped, or still waiting: nothing was recorded, so nothing is sent
   }
-  // No modify out: the OMS has taken an answer for this one before it was sent (a late or repeated one, or
-  // recover()'s), so the order is no longer what the gate judged. Dropped, with nothing more to record. A
-  // fill or a cancel leaves modify_out set.
-  if (!order.modify_out || ending(mod.handle) || is_terminal(order.status) ||
-      order.status == OrderStatus::kUnknown) {
+  if (drop_if_answered(mod)) {
+    return true;
+  }
+  if (ending(mod.handle) || is_terminal(order.status) || order.status == OrderStatus::kUnknown) {
     withdraw_modify(mod, kModifyWithdrawn);
     return true;
   }
@@ -677,9 +707,17 @@ bool OrderRouter::advance_modify(PendingModify& mod, Nanos now) noexcept {
 
 void OrderRouter::drain_modifies() noexcept {
   const Nanos now = oms_->clock().monotonic();
+  bool stopped = false;
   for (PendingModify& m : mods_) {
-    if (!m.done && !advance_modify(m, now)) {
-      break;
+    if (m.done) {
+      continue;
+    }
+    if (!stopped) {
+      stopped = !advance_modify(m, now);
+    } else {
+      // Behind one that must wait nothing is sent or recorded, but an answered entry has nothing to wait for,
+      // and left here it would have its order's next modify refused as already out.
+      static_cast<void>(drop_if_answered(m));
     }
   }
   std::erase_if(mods_, [](const PendingModify& m) { return m.done; });
@@ -694,16 +732,43 @@ OrderRouter::Recovery OrderRouter::unresolved(OrderHandle handle) {
   return Recovery::kUnresolved;
 }
 
+namespace {
+using BrokerState = BrokerOrderView::State;
+
+[[nodiscard]] bool broker_working(const BrokerOrderView& broker) noexcept {
+  return broker.state == BrokerState::kOpen || broker.state == BrokerState::kPartiallyFilled;
+}
+
+// BrokerOrderView: a price or trigger that is absent or 0 is one the adapter didn't say.
+[[nodiscard]] bool said(const std::optional<Price>& price) noexcept {
+  return price.has_value() && price->units() > 0;
+}
+
+[[nodiscard]] bool differs(const std::optional<Price>& broker, const std::optional<Price>& ours) noexcept {
+  return said(broker) && broker != ours;
+}
+
+// The broker names a price or trigger that isn't ours. A MARKET order has no price and an SL-M one neither,
+// so one named for them is a difference too.
+[[nodiscard]] bool at_other_prices(const OrderDetails& ours, const BrokerOrderView& broker) noexcept {
+  return differs(broker.price, ours.price) || differs(broker.trigger_price, ours.trigger_price);
+}
+}  // namespace
+
 OrderRouter::Recovery OrderRouter::reconcile_unknown(OrderHandle handle, const BrokerOrderView& broker) {
   using State = BrokerOrderView::State;
   const Order& order = oms_->order(handle);
   const std::int32_t qty = order.details.qty;
   const std::int32_t filled = broker.filled_qty;
   // A book that can't be true of this order: a modify or fills we have no record of. Never guess (ADR-024).
+  // A price or trigger counts only while the broker still has it working, as in catch_up: later checks would
+  // use ours. Only a SENT order becomes UNKNOWN, so no modify can be out for it, and a value the broker
+  // didn't give is not asked for (unlike book_settles for an order restored mid-change).
   const bool contradicts = (broker.qty > 0 && broker.qty != qty) || filled < order.filled_qty ||
                            filled > qty || (broker.state == State::kOpen && filled >= qty) ||
                            (broker.state == State::kFilled && filled != qty) ||
-                           (broker.state == State::kRejected && filled > 0);
+                           (broker.state == State::kRejected && filled > 0) ||
+                           (broker_working(broker) && at_other_prices(order.details, broker));
   if (contradicts) {
     return unresolved(handle);
   }
@@ -733,21 +798,6 @@ OrderRouter::Recovery OrderRouter::reconcile_unknown(OrderHandle handle, const B
 }
 
 namespace {
-using BrokerState = BrokerOrderView::State;
-
-[[nodiscard]] bool broker_working(const BrokerOrderView& broker) noexcept {
-  return broker.state == BrokerState::kOpen || broker.state == BrokerState::kPartiallyFilled;
-}
-
-// BrokerOrderView: a price or trigger that is absent or 0 is one the adapter didn't say.
-[[nodiscard]] bool said(const std::optional<Price>& price) noexcept {
-  return price.has_value() && price->units() > 0;
-}
-
-[[nodiscard]] bool differs(const std::optional<Price>& broker, const std::optional<Price>& ours) noexcept {
-  return said(broker) && broker != ours;
-}
-
 // A row that may hold a change still out at the broker, which a restored order doesn't know about: a
 // modify's (the higher qty, the old price), one caught out with a cancel, or one a fill moved on to
 // PARTIALLY_FILLED. An OPEN row never does: a modify's request is durable before it is sent (ADR-025).
@@ -761,7 +811,7 @@ using BrokerState = BrokerOrderView::State;
 // trigger where the order type has them. Otherwise recovery holds the order (fail closed).
 [[nodiscard]] bool book_settles(const Order& order, const BrokerOrderView& broker) noexcept {
   const OrderDetails& ours = order.details;
-  if (differs(broker.price, ours.price) || differs(broker.trigger_price, ours.trigger_price)) {
+  if (at_other_prices(ours, broker)) {
     return false;
   }
   if (!mid_change(order.status)) {

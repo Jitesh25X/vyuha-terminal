@@ -1302,9 +1302,15 @@ TEST(ModifyGate, TheApprovalHoldsTheOrderAfterTheModifyAndItsIdentity) {
   EXPECT_EQ(out.approved->judged(), ModifyBasis{});
   EXPECT_FALSE(moved.spent());
   EXPECT_EQ(moved.judged(), (ModifyBasis{.qty = 10, .price = rupees(100)}));
-  // The router's queue moves its entries by assignment.
-  ModifyDecision other = d.modify(o, {.qty = 6});
+  // The router's queue moves its entries by assignment: over an approval for an order with another qty, price
+  // and trigger, so that nothing of it can pass for what was moved in.
+  OrderDetails stop = d.buy(20);
+  stop.order_type = oms::OrderType::kSl;
+  stop.price = rupees(102);
+  stop.trigger_price = rupees(101);
+  ModifyDecision other = d.modify(d.working(stop), {.qty = 6});
   ASSERT_TRUE(other.approved.has_value());
+  ASSERT_EQ(other.approved->judged(), (ModifyBasis{.qty = 20, .price = rupees(102), .trigger = rupees(101)}));
   *other.approved = std::move(moved);
   EXPECT_EQ(other.approved->order().qty, 7);
   EXPECT_EQ(other.approved->judged(), (ModifyBasis{.qty = 10, .price = rupees(100)}));
