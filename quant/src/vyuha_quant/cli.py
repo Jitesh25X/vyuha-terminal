@@ -9,9 +9,11 @@ import logging
 import sys
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 from . import config
+from .costs import store as cost_store
+from .costs.model import Broker, Component
 from .data import banlist, download, holidays
 from .data.instruments import sync
 
@@ -58,6 +60,17 @@ def _parser() -> argparse.ArgumentParser:
     hol = sub.add_parser("holidays", help="exchange holidays").add_subparsers(dest="action", required=True)
     hol.add_parser("seed", help="seed exchange_holiday from exchange_calendars (XBOM)")
 
+    costs = sub.add_parser("costs", help="cost_schedule: tax, exchange and brokerage rates").add_subparsers(
+        dest="action", required=True
+    )
+    costs.add_parser("seed", help="load costs/schedule.csv; new and changed rows are left unverified")
+    cv = costs.add_parser(
+        "verify", help="sign off unverified rates after checking them against their sources (admin, audited)"
+    )
+    cv.add_argument("--user", required=True, help="the admin signing off")
+    cv.add_argument("--component", choices=get_args(Component), help="only this component")
+    cv.add_argument("--broker", choices=get_args(Broker), help="only this broker")
+
     dl = sub.add_parser("download", help="historical data jobs (F-RS-1)").add_subparsers(
         dest="action", required=True
     )
@@ -100,6 +113,10 @@ async def _run(a: argparse.Namespace, settings: config.Settings) -> dict[str, An
                     "up_to_date": latest == day}  # fmt: skip
         case ("holidays", "seed"):
             return await holidays.seed(dsn, day)
+        case ("costs", "seed"):
+            return await cost_store.seed(dsn)
+        case ("costs", "verify"):
+            return await cost_store.verify(dsn, a.user, component=a.component, broker=a.broker)
         case ("download", "plan"):
             spec = download.JobSpec.model_validate_json(a.spec.read_text())
             return await download.plan_report(dsn, spec, a.spec.resolve().parent)
