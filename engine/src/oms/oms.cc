@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <type_traits>
 
 #include "quill/LogMacros.h"
 #include "vyuha/util/log.h"
@@ -100,13 +101,13 @@ constexpr std::size_t kTradeSlotsPerOrder = 16;
 }  // namespace
 
 bool same_request(const OrderDetails& a, const OrderDetails& b) noexcept {
-  return a.client_order_id.view() == b.client_order_id.view() && a.parent_id == b.parent_id &&
-         a.account_id == b.account_id && a.user_id == b.user_id && a.strategy_id == b.strategy_id &&
-         a.source == b.source && a.instrument_id == b.instrument_id && a.side == b.side && a.qty == b.qty &&
-         a.order_type == b.order_type && a.product == b.product && a.validity == b.validity &&
-         a.price == b.price && a.trigger_price == b.trigger_price &&
-         a.market_protection_millipct == b.market_protection_millipct && a.tag.view() == b.tag.view() &&
-         a.is_paper == b.is_paper && a.slice_parent == b.slice_parent && a.bracket == b.bracket;
+  // Whole orders, so a field added later counts without a change here.
+  static_assert(std::is_trivially_copyable_v<OrderDetails>);  // the copy allocates nothing
+  OrderDetails as_asked = b;
+  as_asked.id = a.id;
+  as_asked.created_at = a.created_at;
+  as_asked.slice = a.slice;
+  return a == as_asked;
 }
 
 std::string_view to_string(OrderStatus s) noexcept {

@@ -444,8 +444,9 @@ constexpr Error kUnreadable{ErrorCode::kOrderRecovery, "oms: an open order in Po
 }
 
 // order.bracket as bracket_text writes it: an object whose stop_trigger is a decimal string, and whose
-// stop_price and target_price are each a decimal string, null or absent. Anything else is unreadable, so the
-// order isn't restored without its stop. `column` is jsonb_typeof(bracket), then each part's type and text.
+// stop_price and target_price are each a decimal string, null or absent, with no other key. Anything else is
+// unreadable, so the order isn't restored without its stop, or without a part this engine doesn't know.
+// `column` is jsonb_typeof(bracket), then each part's type and text, then whether an object has another key.
 [[nodiscard]] std::optional<Bracket> parse_bracket(const pqxx::row_ref& row, int column, bool& ok) {
   const auto kind = optional_field<std::string>(row, column);
   if (!kind.has_value()) {
@@ -464,6 +465,10 @@ constexpr Error kUnreadable{ErrorCode::kOrderRecovery, "oms: an open order in Po
     return parse_price(row, at + 1, ok);
   };
   if (*kind != "object") {
+    ok = false;
+    return std::nullopt;
+  }
+  if (optional_field<bool>(row, column + 7).value_or(true)) {
     ok = false;
     return std::nullopt;
   }
@@ -787,7 +792,9 @@ std::expected<std::vector<RecoveredOrder>, Error> load_open_orders(const std::st
              p.id::text, p.qty, p.client_order_id, jsonb_typeof(o.bracket),
              jsonb_typeof(o.bracket->'stop_trigger'), o.bracket->>'stop_trigger',
              jsonb_typeof(o.bracket->'stop_price'), o.bracket->>'stop_price',
-             jsonb_typeof(o.bracket->'target_price'), o.bracket->>'target_price'
+             jsonb_typeof(o.bracket->'target_price'), o.bracket->>'target_price',
+             CASE WHEN jsonb_typeof(o.bracket) = 'object'
+                  THEN o.bracket - ARRAY['stop_trigger', 'stop_price', 'target_price'] <> '{}'::jsonb END
            FROM "order" o
            LEFT JOIN order_slice_parent p ON p.id = o.slice_parent_id
            LEFT JOIN LATERAL (SELECT seq, to_status FROM order_event WHERE order_id = o.id

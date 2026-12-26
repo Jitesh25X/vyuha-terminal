@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <exception>  // rapidcheck's headers use std::exception_ptr without including it
 #include <optional>
+#include <set>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -170,6 +171,30 @@ TEST(RiskGate, CodesMatchTheSpecTable) {
   EXPECT_EQ(std::to_underlying(RuleCode::kDiscipline), kRuleCount);
   EXPECT_EQ(code_text(static_cast<RuleCode>(0)), "R-UNKNOWN");
   EXPECT_EQ(code_text(static_cast<RuleCode>(kRuleCount + 1)), "R-UNKNOWN");
+}
+
+// The code goes into OrderEventRecord::reason_code, and Oms::apply refuses an event whose code doesn't fit,
+// so a refusal with a long one would never be recorded. Every value of each enum's type, named or not, so a
+// new enumerator is covered without a change here. risk_gate.cc checks the same when it compiles.
+TEST(RiskGate, EveryReasonCodeFitsTheEventThatRecordsIt) {
+  constexpr unsigned kValues = 256;
+  std::set<std::string_view> too_long;
+  for (std::size_t code = 0; code <= kRuleCount + 1; ++code) {
+    for (unsigned reason = 0; reason < kValues; ++reason) {
+      for (unsigned source = 0; source < kValues; ++source) {
+        for (const bool alert : {false, true}) {
+          const std::string_view text = reason_text({.code = static_cast<RuleCode>(code),
+                                                     .alert = alert,
+                                                     .reason = static_cast<RuleReason>(reason),
+                                                     .source = static_cast<DataSource>(source)});
+          if (oms::OrderEventRecord event; text.empty() || !event.reason_code.assign(text)) {
+            too_long.insert(text);
+          }
+        }
+      }
+    }
+  }
+  EXPECT_EQ(too_long, std::set<std::string_view>{});
 }
 
 TEST(RiskGate, ATableMustFollowTheChainOrder) {

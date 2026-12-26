@@ -39,13 +39,31 @@ bool modifiable(const oms::Order& order, const ModifyRequest& request) noexcept 
          !live.slice_parent.has_value() && !live.slice.sliced();
 }
 
-}  // namespace
-
-std::string_view code_text(RuleCode code) noexcept {
+constexpr std::string_view code_of(RuleCode code) noexcept {
   return in_chain(code) ? kCodeText.at(std::to_underlying(code) - 1U) : std::string_view("R-UNKNOWN");
 }
 
-std::string_view reason_text(const RuleResult& result) noexcept {
+constexpr std::string_view missing_text(DataSource source) noexcept {
+  switch (source) {
+    case DataSource::kPositions:
+      return "R-DATA-MISSING:positions";
+    case DataSource::kPnl:
+      return "R-DATA-MISSING:pnl";
+    case DataSource::kMargin:
+      return "R-DATA-MISSING:margin";
+    case DataSource::kGreeks:
+      return "R-DATA-MISSING:greeks";
+    case DataSource::kDiscipline:
+      return "R-DATA-MISSING:discipline";
+    case DataSource::kMark:
+      return "R-DATA-MISSING:mark";
+    case DataSource::kNone:
+      return "R-DATA-MISSING";
+  }
+  return "R-DATA-MISSING";
+}
+
+constexpr std::string_view reason_of(const RuleResult& result) noexcept {
   if (result.code == RuleCode::kDup && result.alert) {
     return oms::kDupTableFull;
   }
@@ -55,23 +73,7 @@ std::string_view reason_text(const RuleResult& result) noexcept {
     case RuleReason::kTriggerBand:
       return kTriggerBandReason;
     case RuleReason::kDataMissing:
-      switch (result.source) {
-        case DataSource::kPositions:
-          return "R-DATA-MISSING:positions";
-        case DataSource::kPnl:
-          return "R-DATA-MISSING:pnl";
-        case DataSource::kMargin:
-          return "R-DATA-MISSING:margin";
-        case DataSource::kGreeks:
-          return "R-DATA-MISSING:greeks";
-        case DataSource::kDiscipline:
-          return "R-DATA-MISSING:discipline";
-        case DataSource::kMark:
-          return "R-DATA-MISSING:mark";
-        case DataSource::kNone:
-          return "R-DATA-MISSING";
-      }
-      return "R-DATA-MISSING";
+      return missing_text(result.source);
     case RuleReason::kNoCover:
       return "R-SHORT-OPT:no-cover";
     case RuleReason::kUncover:
@@ -80,6 +82,8 @@ std::string_view reason_text(const RuleResult& result) noexcept {
       return kFreezeUnknownReason;
     case RuleReason::kFreezeExceeded:
       return kFreezeExceededReason;
+    case RuleReason::kBracketOnLeg:
+      return kBracketOnLegReason;
     case RuleReason::kBracketSliced:
       return kBracketSlicedReason;
     case RuleReason::kBracketReducing:
@@ -101,8 +105,40 @@ std::string_view reason_text(const RuleResult& result) noexcept {
     case RuleReason::kRule:
       break;
   }
-  return code_text(result.code);
+  return code_of(result.code);
 }
+
+// Every code the gate can give fits the event that records it: Oms::apply refuses an event whose code
+// doesn't, so that refusal would never be recorded. The loops run over every value of the enums' type, named
+// or not, so a new enumerator is checked without a change here. `source` is only read by missing_text.
+constexpr bool every_code_fits() noexcept {
+  constexpr unsigned kValues = 256;  // of a std::uint8_t
+  const auto fits = [](std::string_view text) {
+    return !text.empty() && text.size() <= decltype(oms::OrderEventRecord::reason_code)::capacity();
+  };
+  for (unsigned value = 0; value < kValues; ++value) {
+    if (!fits(missing_text(static_cast<DataSource>(value)))) {
+      return false;
+    }
+    for (std::size_t code = 0; code <= kRuleCount + 1; ++code) {  // and one outside the chain on each side
+      for (const bool alert : {false, true}) {
+        if (!fits(reason_of({.code = static_cast<RuleCode>(code),
+                             .alert = alert,
+                             .reason = static_cast<RuleReason>(value)}))) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+static_assert(every_code_fits(), "a reason code is longer than OrderEventRecord::reason_code");
+
+}  // namespace
+
+std::string_view code_text(RuleCode code) noexcept { return code_of(code); }
+
+std::string_view reason_text(const RuleResult& result) noexcept { return reason_of(result); }
 
 std::expected<RiskGate, Error> RiskGate::create(std::span<const Rule> rules, const IClock& clock) noexcept {
   std::uint8_t last = 0;
