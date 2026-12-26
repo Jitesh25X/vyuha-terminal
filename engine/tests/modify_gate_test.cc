@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>  // rapidcheck's headers use std::exception_ptr without including it
 #include <optional>
 #include <string>
@@ -950,20 +951,6 @@ TEST(PureCutGate, ALiveCutPassesOnStaleMarksGreeksAndMarginButNotWithoutPosition
   }
 }
 
-// Rule 18 runs for a reducing order too: a hedge sell cut to a quantity that still leaves a short bare is
-// refused, outage or not.
-TEST(PureCutGate, ACutOfAMarketHedgeSellIsStillRefusedIfItUncoversAShort) {
-  ModDesk d;
-  d.fill(Side::kBuy, 130, rupees(100), kOption);
-  d.fill(Side::kSell, 130, rupees(100), kOption2);
-  OrderDetails details = unpriced_order(d, oms::OrderType::kMarket, Side::kSell);
-  details.instrument_id = kOption;
-  details.qty = 130;
-  const oms::Order o = d.working(details);
-  d.clock.advance(kLtpMaxAge + 1);
-  EXPECT_EQ(refusal(d.modify(o, {.qty = 65}).rejection), "R-SHORT-OPT-UNCOVER");
-}
-
 // Whatever the LTP, the limits and the cut: with no fresh LTP a pure cut of a MARKET or SL-M order passes
 // R-ORDER-VALUE, and with one it passes exactly when it is inside both limits (D-62).
 RC_GTEST_PROP(PureCutGate, OrderValueJudgesAnUnpricedCutOnlyOnAFreshLtp, ()) {
@@ -989,6 +976,248 @@ RC_GTEST_PROP(PureCutGate, OrderValueJudgesAnUnpricedCutOnlyOnAFreshLtp, ()) {
   const bool inside = qty * unit <= max_value && qty <= max_lots;
   const ModifyDecision cut = d.modify(o, {.qty = qty});
   RC_ASSERT(refusal(cut.rejection) == (stale || inside ? "approved" : "R-ORDER-VALUE"));
+}
+
+// ---- a pure cut skips rule 18's uncover check (D-63) ----
+
+constexpr std::int64_t kPutOption2 = 32;  // the put option's twin, so a long put can cover a short one
+
+// Each way an order takes cover away: four lots of cover held against four lots short, and an order for two
+// of them. One lot of it would still leave a short bare, so a cut to one lot can't pass the check itself.
+struct UncoverCase {
+  std::string_view name;
+  std::int64_t cover;    // what the order trades
+  Side side;             // of the order: the side that takes the cover away
+  std::int64_t shorted;  // the option held short
+};
+constexpr std::array<UncoverCase, 4> kUncoverCases{{
+    {.name = "LongCall", .cover = kOption, .side = Side::kSell, .shorted = kOption2},
+    {.name = "LongPut", .cover = kPutOption, .side = Side::kSell, .shorted = kPutOption2},
+    {.name = "LongFutureUnderCalls", .cover = kHedgeFut, .side = Side::kSell, .shorted = kOption},
+    {.name = "ShortFutureUnderPuts", .cover = kHedgeFut, .side = Side::kBuy, .shorted = kPutOption},
+}};
+constexpr std::string_view kUncoverText = "R-SHORT-OPT-UNCOVER";
+constexpr std::int32_t kOneLot = 65;
+
+void add_put_twin(ModDesk& d) {
+  const InstrumentRef twin = *d.instruments.find(kPutOption);
+  ASSERT_TRUE(d.instruments.put(kPutOption2, twin));
+  d.tick(kPutOption2, rupees(100));
+  d.mark(kPutOption2, rupees(100));
+}
+
+// Rule 18 alone, with the facts evaluate_modify gives a modify.
+Outcome rule18_of_modify(const ModDesk& d, const OrderDetails& o, bool pure_cut, bool opening = false) {
+  const auto rules = all_rules();
+  const auto found = std::ranges::find(rules, RuleCode::kShortOpt, &Rule::code);
+  const GateFacts facts{.now = d.clock.now(),
+                        .monotonic = d.clock.monotonic(),
+                        .opening = opening,
+                        .instrument = d.instruments.find(o.instrument_id),
+                        .account = std::as_const(d.ctx).accounts.find(o.account_id),
+                        .modify = true,
+                        .pure_cut = pure_cut};
+  return found->eval(d.ctx, o, facts);
+}
+
+// Paper or live, and with the order in the book's working totals (M2.6) or not (today).
+struct UncoverSetup {
+  bool live{false};
+  bool counted{false};
+};
+constexpr std::array<UncoverSetup, 4> kUncoverSetups{{{.live = false, .counted = false},
+                                                      {.live = false, .counted = true},
+                                                      {.live = true, .counted = false},
+                                                      {.live = true, .counted = true}}};
+
+class CutOfAHedge : public testing::TestWithParam<std::tuple<std::size_t, oms::OrderType>> {
+ protected:
+  [[nodiscard]] static const UncoverCase& test_case() { return kUncoverCases.at(std::get<0>(GetParam())); }
+  [[nodiscard]] static oms::OrderType type() { return std::get<1>(GetParam()); }
+  [[nodiscard]] static bool is_stop() {
+    return type() == oms::OrderType::kSl || type() == oms::OrderType::kSlM;
+  }
+  [[nodiscard]] static bool has_price() {
+    return type() == oms::OrderType::kLimit || type() == oms::OrderType::kSl;
+  }
+  // Holds the book and gives the working order for two lots.
+  static oms::Order two_lots(ModDesk& d, const UncoverSetup& setup) {
+    add_put_twin(d);
+    const UncoverCase& c = test_case();
+    d.fill(c.side == Side::kSell ? Side::kBuy : Side::kSell, 4 * kLot, rupees(100), c.cover);
+    d.fill(Side::kSell, 4 * kLot, rupees(100), c.shorted);
+    OrderDetails o = setup.live ? d.live_order() : d.order();
+    o.instrument_id = c.cover;
+    o.side = c.side;
+    o.qty = 2 * kOneLot;
+    o.order_type = type();
+    o.price = has_price() ? mirrored(is_stop() ? rupees(102) : rupees(100), c.side) : std::nullopt;
+    o.trigger_price = is_stop() ? mirrored(rupees(101), c.side) : std::nullopt;
+    return setup.counted ? d.working(o) : ModDesk::unseeded(o);
+  }
+  // The same order, new, at one lot: what a cut to one lot leaves.
+  static OrderDetails one_lot(const oms::Order& order) {
+    OrderDetails o = order.details;
+    o.qty = kOneLot;
+    return o;
+  }
+};
+
+TEST_P(CutOfAHedge, IsApprovedWithNoWarningThoughWhatIsLeftWouldStillUncoverAShort) {
+  for (const UncoverSetup& setup : kUncoverSetups) {
+    SCOPED_TRACE(testing::Message() << "live " << setup.live << ", counted " << setup.counted);
+    ModDesk d;
+    const oms::Order o = two_lots(d, setup);
+    for (const bool stale : {false, true}) {
+      SCOPED_TRACE(testing::Message() << "stale " << stale);
+      if (stale) {
+        d.clock.advance(kLtpMaxAge + 1);
+        // R-FAT-FINGER or R-ORDER-VALUE refuses a new order on a stale LTP first, so ask rule 18 itself.
+        const Outcome alone = d.check_reducing(RuleCode::kShortOpt, one_lot(o));
+        EXPECT_EQ(alone.verdict, Verdict::kReject);
+        EXPECT_EQ(alone.reason, RuleReason::kUncover);
+      } else {
+        EXPECT_EQ(refusal(d.gate.evaluate(d.ctx, one_lot(o)).rejection), kUncoverText);
+      }
+      const ModifyDecision cut = d.modify(o, {.qty = kOneLot});
+      EXPECT_EQ(refusal(cut.rejection), "approved");
+      EXPECT_TRUE(cut.approved.has_value());
+      EXPECT_EQ(cut.warning_count, 0U);
+    }
+  }
+}
+
+TEST_P(CutOfAHedge, AnyOtherModifyIsStillRefusedAsUncovering) {
+  for (const UncoverSetup& setup : kUncoverSetups) {
+    SCOPED_TRACE(testing::Message() << "live " << setup.live << ", counted " << setup.counted);
+    ModDesk d;
+    const oms::Order o = two_lots(d, setup);
+    EXPECT_EQ(refusal(d.modify(o, {.qty = 3 * kOneLot}).rejection), kUncoverText);  // a raise
+    if (has_price()) {
+      const std::optional<Price> own = o.details.price;
+      const std::optional<Price> moved = mirrored(rupees(103), test_case().side);
+      EXPECT_EQ(refusal(d.modify(o, {.price = moved}).rejection), kUncoverText);
+      EXPECT_EQ(refusal(d.modify(o, {.qty = kOneLot, .price = own}).rejection), kUncoverText);
+      EXPECT_EQ(refusal(d.modify(o, {.qty = kOneLot, .price = moved}).rejection), kUncoverText);
+    }
+    if (is_stop()) {
+      const std::optional<Price> own = o.details.trigger_price;
+      const std::optional<Price> moved = mirrored(paise(10'150), test_case().side);
+      EXPECT_EQ(refusal(d.modify(o, {.trigger = moved}).rejection), kUncoverText);
+      EXPECT_EQ(refusal(d.modify(o, {.qty = kOneLot, .trigger = own}).rejection), kUncoverText);
+      EXPECT_EQ(refusal(d.modify(o, {.qty = kOneLot, .trigger = moved}).rejection), kUncoverText);
+    }
+  }
+}
+
+TEST_P(CutOfAHedge, IsStillRefusedWithNoPositionsLoaded) {
+  for (const UncoverSetup& setup : kUncoverSetups) {
+    SCOPED_TRACE(testing::Message() << "live " << setup.live << ", counted " << setup.counted);
+    ModDesk d;
+    const oms::Order o = two_lots(d, setup);
+    d.sb.set_positions_loaded(false);
+    EXPECT_EQ(refusal(d.modify(o, {.qty = kOneLot}).rejection), "R-DATA-MISSING:positions");
+    // An earlier rule says so in the full chain; rule 18 does too, asked alone.
+    EXPECT_TRUE(names(rule18_of_modify(d, one_lot(o), /*pure_cut=*/true), DataSource::kPositions));
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(ModifyGate, CutOfAHedge,
+                         testing::Combine(testing::Range(std::size_t{0}, kUncoverCases.size()),
+                                          testing::Values(oms::OrderType::kLimit, oms::OrderType::kMarket,
+                                                          oms::OrderType::kSl, oms::OrderType::kSlM)),
+                         [](const testing::TestParamInfo<CutOfAHedge::ParamType>& info) {
+                           const oms::OrderType type = std::get<1>(info.param);
+                           const std::string_view suffix = type == oms::OrderType::kLimit    ? "Limit"
+                                                           : type == oms::OrderType::kMarket ? "Market"
+                                                           : type == oms::OrderType::kSl     ? "Sl"
+                                                                                             : "SlM";
+                           return std::string(kUncoverCases.at(std::get<0>(info.param)).name) +
+                                  std::string(suffix);
+                         });
+
+// Rule 18 on its own, because earlier rules refuse these first in the full chain: the skip is only of the
+// uncover check.
+TEST(PureCutGate, RuleShortOptStillRefusesACutOfAnUnknownInstrumentAndAnOpeningShortWithNoCover) {
+  const ModDesk d;
+  OrderDetails unknown = d.option_order(Side::kSell, kOneLot, false);
+  unknown.instrument_id = 31;  // not in the master
+  EXPECT_EQ(rule18_of_modify(d, unknown, /*pure_cut=*/true).verdict, Verdict::kReject);
+  // The gate never calls a pure cut opening once positions are loaded; if it did, cover would be asked for.
+  const OrderDetails bare = d.option_order(Side::kSell, kOneLot, false);
+  const Outcome out = rule18_of_modify(d, bare, /*pure_cut=*/true, /*opening=*/true);
+  EXPECT_EQ(out.verdict, Verdict::kReject);
+  EXPECT_EQ(out.reason, RuleReason::kNoCover);
+}
+
+TEST(PureCutGate, ANewOpeningShortWithNoCoverIsStillRefusedNoCover) {
+  for (const bool live : {false, true}) {
+    ModDesk d;
+    d.fresh_greeks_all();
+    const OrderDetails bare = d.option_order(Side::kSell, kOneLot, live);
+    EXPECT_EQ(refusal(d.gate.evaluate(d.ctx, bare).rejection), "R-SHORT-OPT:no-cover");
+  }
+}
+
+// One underlying's calls, puts and futures, a random position in each. Every option has fresh Greeks: a live
+// future sold through flat is opening, and rule 17 would refuse it for them before rule 18 is asked.
+void random_hedged_book(ModDesk& d) {
+  for (const std::int64_t id : {kOption, kOption2, kCallFar, kPutOption, kPutOption2, kFarPut, kHedgeFut,
+                                kHedgeFutNear, kHedgeFut25}) {
+    const auto lots = *rc::gen::inRange<std::int64_t>(-3, 5);
+    if (lots != 0) {
+      const std::int64_t units = std::abs(lots) * d.instruments.find(id)->lot_size;
+      d.fill(lots > 0 ? Side::kBuy : Side::kSell, units, rupees(100), id);
+    }
+    if (d.instruments.find(id)->segment == Segment::kOpt) {
+      ASSERT_TRUE(
+          d.sb.set_greeks(id, {.delta = 50 * kRupee, .vega = 2 * kRupee, .as_of = d.clock.monotonic()}));
+    }
+  }
+}
+
+// Whatever is held, and whatever the order: a pure cut is never refused as uncovering, while a new order for
+// what the cut leaves is refused exactly when the book says it uncovers.
+TEST(PureCutGate, IsNeverRefusedAsUncoveringThoughTheSameQtyNewIsWheneverItUncovers) {
+  int uncovering = 0;
+  int covered = 0;
+  const bool ok = rc::check([&] {
+    ModDesk d;
+    add_put_twin(d);
+    random_hedged_book(d);
+    OrderDetails details = *rc::gen::arbitrary<bool>() ? d.live_order() : d.order();
+    details.instrument_id = *rc::gen::element(kOption, kPutOption, kHedgeFut, kHedgeFutNear, kHedgeFut25);
+    const InstrumentRef& traded = *d.instruments.find(details.instrument_id);
+    const bool option = traded.segment == Segment::kOpt;
+    details.side = option ? Side::kSell : *rc::gen::element(Side::kBuy, Side::kSell);
+    if (*rc::gen::arbitrary<bool>()) {
+      details.order_type = oms::OrderType::kMarket;
+      details.price.reset();
+    }
+    const auto lots = *rc::gen::inRange<std::int32_t>(2, 7);
+    const auto left = *rc::gen::inRange<std::int32_t>(1, lots);
+    details.qty = lots * traded.lot_size;
+    const oms::Order order = *rc::gen::arbitrary<bool>() ? d.working(details) : ModDesk::unseeded(details);
+
+    OrderDetails fresh = details;
+    fresh.qty = left * traded.lot_size;
+    // An option sold beyond what is held opens a short: that asks for cover of its own, not this check.
+    if (!option || RiskGate::reduces(d.ctx, fresh)) {
+      const bool uncovers = d.sb.uncover(kAccount, fresh.instrument_id, fresh.side, fresh.qty).uncovers;
+      const GateDecision as_new = d.gate.evaluate(d.ctx, fresh);
+      RC_ASSERT((refusal(as_new.rejection) == kUncoverText) == uncovers);
+      ++(uncovers ? uncovering : covered);
+    }
+    if (*rc::gen::arbitrary<bool>()) {
+      d.clock.advance(kLtpMaxAge + 1);
+    }
+    const ModifyDecision cut = d.modify(order, {.qty = fresh.qty});
+    RC_ASSERT(refusal(cut.rejection) == "approved");
+    RC_ASSERT(cut.warning_count == 0U);
+  });
+  EXPECT_TRUE(ok);
+  EXPECT_GT(uncovering, 0);
+  EXPECT_GT(covered, 0);
 }
 
 // ---- what a modify must be before the rules look at it ----

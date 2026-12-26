@@ -424,7 +424,10 @@ Outcome cover_check(const GateContext& ctx, const OrderDetails& o, const GateFac
 // The rule runs for every order, not only opening ones (D-39 (10)): an order that takes cover away from a
 // short is judged as an opening one would be, though it reduces a position. Three cases. An opening sell of
 // an option must fit the lots limit and have cover. Any other order that reduces a long option or a covering
-// future must leave every short as covered as it was. Everything else passes.
+// future must leave every short as covered as it was. Everything else passes, and so does a pure quantity cut
+// of a working order that would face the uncover check (D-63): the check reads the quantity that is left, and
+// the cut only shrinks what the order takes from the cover. An unknown instrument or positions that aren't
+// loaded still refuse the cut.
 Outcome short_opt(const GateContext& ctx, const OrderDetails& o, const GateFacts& f) noexcept {
   if (f.instrument == nullptr) {
     return reject();  // can't tell what it is, so can't tell whether it needs or takes cover: fail closed
@@ -451,7 +454,7 @@ Outcome short_opt(const GateContext& ctx, const OrderDetails& o, const GateFacts
     return by_limit;
   }
   if (may_uncover) {
-    return uncover_check(ctx, o);
+    return f.pure_cut ? Outcome{} : uncover_check(ctx, o);
   }
   const Outcome covered = cover_check(ctx, o, f);
   return covered.verdict == Verdict::kReject ? covered : by_limit;

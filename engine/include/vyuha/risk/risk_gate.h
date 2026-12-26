@@ -151,7 +151,7 @@ struct GateFacts {
   // A modify that only cuts the quantity, with no price or trigger in the request (the R-KILL exemption's
   // test): the bracket's prices were judged when the entry was placed, so they aren't again (D-60 (9)), nor
   // are the order's own: R-FAT-FINGER passes it (D-61). R-ORDER-VALUE passes one of a MARKET or SL-M order
-  // when there is no fresh LTP to value it at (D-62).
+  // when there is no fresh LTP to value it at (D-62). R-SHORT-OPT skips its uncover check (D-63).
   bool pure_cut{false};
 };
 
@@ -258,8 +258,9 @@ class RiskGate {
   //  - A pure cut (a smaller qty, no price or trigger in the request) skips R-KILL (D-59) and passes
   //    R-FAT-FINGER whatever the LTP, trigger or circuit band (D-61); a bracketed entry's bracket price
   //    checks are skipped too (D-60 (9)). R-ORDER-VALUE passes one of a MARKET or SL-M order when there is
-  //    no fresh LTP to value it at (D-62). A cut that names a price or trigger, even an unchanged one, gets
-  //    none of this.
+  //    no fresh LTP to value it at (D-62). R-SHORT-OPT doesn't ask whether what is left uncovers a short
+  //    (D-63); an unknown instrument or positions not loaded still refuse it. A cut that names a price or
+  //    trigger, even an unchanged one, gets none of this.
   // A modify that asks for nothing, for a qty at or below what has filled, or for an order that has ended,
   // is refused R-ORDER-SHAPE. The approval is spent by OrderRouter::modify; one approved here for an order
   // that can't be modified is refused there.
@@ -296,9 +297,10 @@ class RiskGate {
     bool parent_check{false};
     bool modify{false};
     // A modify that only cuts the quantity, with no price or trigger in the request (D-59): R-KILL doesn't
-    // apply, as a cut can only reduce the order's own size, and R-FAT-FINGER passes it (D-61, through
-    // GateFacts::pure_cut). Anything else, a cut with a price included, stays refused under a kill and is
-    // checked in full by R-FAT-FINGER.
+    // apply, as a cut can only reduce the order's own size. Through GateFacts::pure_cut, R-FAT-FINGER passes
+    // it (D-61), R-ORDER-VALUE passes a MARKET or SL-M one with no fresh LTP (D-62) and R-SHORT-OPT skips its
+    // uncover check (D-63). Anything else, a cut with a price included, stays refused under a kill and is
+    // checked in full by all three.
     bool pure_cut{false};
   };
   [[nodiscard]] static constexpr bool skipped(const Mode& mode, RuleCode code) noexcept {
