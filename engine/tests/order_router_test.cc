@@ -2248,6 +2248,25 @@ TEST(ModifyRouter, AHeldModifyWhoseRecordCantBeWrittenIsNotSentUntilItIs) {
   EXPECT_EQ(r.broker.modifies.size(), 1U);
 }
 
+TEST(ModifyRouter, AHeldModifyTheLogRefusesOnceItsOrderIsAckedIsDropped) {
+  ModRig r;
+  const OrderHandle h = r.sent_order();
+  ASSERT_TRUE(r.modify(h, kRepriced));
+  ASSERT_TRUE(r.oms.apply(h, E::kBrokerAck, {.broker_order_id = "B1"}));
+  r.settle();
+  r.sink.is_healthy = false;  // ADR-027: no price change while the log isn't durable
+  const std::size_t before = r.sink.events.size();
+  r.router.poll();
+  EXPECT_EQ(r.router.modifies_queued(), 0U);
+  EXPECT_EQ(r.router.modifies_dropped(), 1U);
+  EXPECT_EQ(r.router.changed_modify_approvals(), 0U);
+  EXPECT_EQ(r.sink.events.size(), before);
+  EXPECT_EQ(r.oms.order(h).status, kOpen);
+  r.sink.is_healthy = true;
+  r.router.poll();
+  EXPECT_TRUE(r.broker.modifies.empty());
+}
+
 TEST(ModifyRouter, ARefusedOrUnhealthyLogNeverLetsAModifyOut) {
   ModRig r;
   const OrderHandle h = r.open_order();
@@ -2617,6 +2636,23 @@ TEST(ModifyRouter, AnApprovalForAnotherOrderOrAnotherStateOrASpentOneIsRefused) 
   EXPECT_EQ(r.router.modify(99, r.approval(a, kRepriced)).error().code, ErrorCode::kInvalidArgument);
   EXPECT_EQ(r.router.modifies_queued(), 0U);
   EXPECT_EQ(r.oms.order(a).status, kOpen);
+}
+
+TEST(ModifyRouter, AnApprovalThatDiffersOnlyInTheBrokersOrderIdIsForAnotherOrder) {
+  ModRig r;
+  const OrderHandle h = r.open_order();  // B1 at the broker
+  oms::Order other = r.oms.order(h);
+  ASSERT_TRUE(other.broker_order_id.assign("B2"));
+  const std::size_t before = r.sink.events.size();
+  const auto result = r.router.modify(h, testing::approve_modify(other, kRepriced, r.clock));
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().code, ErrorCode::kInvalidArgument);
+  EXPECT_EQ(result.error().detail, "router: the modify approval is for another order");
+  EXPECT_EQ(r.router.changed_modify_approvals(), 0U);
+  EXPECT_EQ(r.sink.events.size(), before);
+  // One given before the ack has no broker id to compare.
+  other.broker_order_id = {};
+  EXPECT_TRUE(r.router.modify(h, testing::approve_modify(other, kRepriced, r.clock)).has_value());
 }
 
 TEST(ModifyRouter, ARestoredOrderIsNotModifiedUntilReconciled) {

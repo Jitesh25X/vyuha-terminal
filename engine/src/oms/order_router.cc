@@ -438,6 +438,45 @@ bool OrderRouter::ending(OrderHandle handle) const noexcept {
          std::ranges::find(cancels_, handle) != cancels_.end();
 }
 
+namespace {
+// This approval was given for this order, whatever qty, price and trigger the order has now. Everything else
+// about an order is fixed.
+[[nodiscard]] bool same_order(const Order& order, const risk::ApprovedModify& approved) noexcept {
+  const OrderDetails& after = approved.order();
+  OrderDetails expected = order.details;
+  expected.qty = after.qty;
+  expected.price = after.price;
+  expected.trigger_price = after.trigger_price;
+  return after == expected && (approved.broker_order_id().empty() || order.broker_order_id.empty() ||
+                               approved.broker_order_id() == order.broker_order_id);
+}
+
+// The approval's result is what it judged plus what it asks for. RiskGate builds it so; checked all the same.
+[[nodiscard]] bool consistent(const risk::ApprovedModify& approved) noexcept {
+  const risk::ModifyRequest& request = approved.request();
+  risk::ModifyBasis expected = approved.judged();
+  expected.qty = request.qty != 0 ? request.qty : expected.qty;
+  expected.price = request.price.has_value() ? request.price : expected.price;
+  expected.trigger = request.trigger.has_value() ? request.trigger : expected.trigger;
+  return request.qty >= 0 && risk::basis_of(approved.order()) == expected;
+}
+
+// The order's qty, price or trigger is no longer what the gate judged: what it approved as a cut may now be a
+// raise. Fills don't count.
+[[nodiscard]] bool changed_since_judged(const Order& order, const risk::ApprovedModify& approved) noexcept {
+  return approved.judged() != risk::basis_of(order.details);
+}
+
+// NOLINTNEXTLINE(bugprone-exception-escape): only the logger could throw, as in modify()
+void log_changed(const Order& order) noexcept {
+  if (quill::Logger* logger = log::engine(); logger != nullptr) {
+    const auto id = order.details.id.to_chars();
+    LOG_WARNING(logger, "a modify approval was refused: order={} changed after the gate judged it",
+                std::string_view(id.data(), id.size()));
+  }
+}
+}  // namespace
+
 // Why this approval can't go to this order, as static text; empty if nothing is against it.
 std::string_view OrderRouter::modify_refusal(OrderHandle handle,
                                              const risk::ApprovedModify& approved) const noexcept {
@@ -485,15 +524,13 @@ std::expected<void, Error> OrderRouter::modify(OrderHandle handle, risk::Approve
   if (mods_.size() >= oms_->capacity()) {
     return std::unexpected(Error{ErrorCode::kCapacityExceeded, "router: modify queue full"});
   }
-  const risk::ModifyRequest& request = approved.request();
-  OrderDetails expected = order.details;
-  expected.qty = request.qty != 0 ? request.qty : expected.qty;
-  expected.price = request.price.has_value() ? request.price : expected.price;
-  expected.trigger_price = request.trigger.has_value() ? request.trigger : expected.trigger_price;
-  if (request.qty < 0 || !(approved.order() == expected) ||
-      (!approved.broker_order_id().empty() && !order.broker_order_id.empty() &&
-       approved.broker_order_id() != order.broker_order_id)) {
+  if (!same_order(order, approved) || !consistent(approved)) {
     return refuse("router: the modify approval is for another order");
+  }
+  if (changed_since_judged(order, approved)) {
+    ++changed_modify_approvals_;
+    log_changed(order);
+    return std::unexpected(Error{ErrorCode::kApprovalStale, kModifyOrderChanged});
   }
   if (const Nanos age = oms_->clock().monotonic() - approved.stamp().monotonic;
       age < 0 || age > approval_max_age_ || paused_since(approved.stamp())) {
@@ -508,7 +545,7 @@ std::expected<void, Error> OrderRouter::modify(OrderHandle handle, risk::Approve
   std::erase_if(mods_, [handle](const PendingModify& m) { return m.handle == handle && m.sent; });
   PendingModify mod{.handle = handle, .approved = std::move(approved)};
   if (order.status != OrderStatus::kSent) {
-    const risk::ModifyRequest& asked = mod.approved.request();  // not `request`: that was moved from
+    const risk::ModifyRequest& asked = mod.approved.request();
     const auto recorded = oms_->apply(handle, OrderEvent::kModifyRequest,
                                       {.modified_qty = asked.qty,
                                        .modified_price = asked.price,
@@ -552,6 +589,45 @@ namespace {
 }
 }  // namespace
 
+// A modify held while its order was SENT: records its request once the order is OPEN (D-47). False if it
+// still waits, or was dropped.
+bool OrderRouter::record_held(PendingModify& mod, Nanos now) noexcept {
+  const Order& order = oms_->order(mod.handle);
+  const auto drop = [&] {
+    mod.done = true;
+    ++modifies_dropped_;
+    return false;
+  };
+  if (ending(mod.handle) || order.status == OrderStatus::kUnknown || order.needs_reconcile ||
+      !overdue_at(mod.approved.stamp(), mod.expire_after_pause, now).empty()) {
+    return drop();  // the order ended, or it waited too long for its ack
+  }
+  if (order.status == OrderStatus::kSent) {
+    return false;
+  }
+  // Checked again, because it was held. Nothing changes a SENT order's values today: the ack and a reconcile
+  // leave them, and only a modify changes them, which this router refuses while one is held.
+  if (changed_since_judged(order, mod.approved)) {
+    ++changed_modify_approvals_;
+    log_changed(order);
+    return drop();
+  }
+  const risk::ModifyRequest& request = mod.approved.request();
+  const auto recorded = oms_->apply(mod.handle, OrderEvent::kModifyRequest,
+                                    {.modified_qty = request.qty,
+                                     .modified_price = request.price,
+                                     .modified_trigger = request.trigger,
+                                     .gate = mod.approved.stamp()});
+  if (!recorded.has_value()) {
+    // A full sink: try again on the next poll. Otherwise the log refused it (ADR-027) or the order moved on,
+    // and it won't change by waiting.
+    return recorded.error().code == ErrorCode::kCapacityExceeded ? false : drop();
+  }
+  mod.recorded = true;
+  mod.ticket = sink_->pushed();
+  return true;
+}
+
 bool OrderRouter::advance_modify(PendingModify& mod, Nanos now) noexcept {
   const Order& order = oms_->order(mod.handle);
   if (mod.sent) {  // the answer comes through the OMS's events
@@ -562,34 +638,14 @@ bool OrderRouter::advance_modify(PendingModify& mod, Nanos now) noexcept {
     withdraw_modify(mod, mod.withdraw);
     return true;
   }
-  if (!mod.recorded) {
-    const OrderStatus status = order.status;
-    const bool gone = ending(mod.handle) || status == OrderStatus::kUnknown || order.needs_reconcile;
-    if (gone || !overdue_at(mod.approved.stamp(), mod.expire_after_pause, now).empty()) {
-      mod.done = true;  // the order ended, or waited too long for its ack: nothing was recorded
-      ++modifies_dropped_;
-      return true;
-    }
-    if (status == OrderStatus::kSent) {
-      return true;  // held until the ack has moved it to OPEN (D-47)
-    }
-    const risk::ModifyRequest& request = mod.approved.request();
-    const auto recorded = oms_->apply(mod.handle, OrderEvent::kModifyRequest,
-                                      {.modified_qty = request.qty,
-                                       .modified_price = request.price,
-                                       .modified_trigger = request.trigger,
-                                       .gate = mod.approved.stamp()});
-    if (!recorded.has_value()) {
-      if (recorded.error().code != ErrorCode::kCapacityExceeded) {
-        mod.done = true;  // the log refused it (ADR-027) or the order moved on: it won't change by waiting
-        ++modifies_dropped_;
-      }
-      return true;  // a full sink: try again on the next poll; nothing is sent
-    }
-    mod.recorded = true;
-    mod.ticket = sink_->pushed();
+  if (!mod.recorded && !record_held(mod, now)) {
+    return true;  // dropped, or still waiting: nothing was recorded, so nothing is sent
   }
-  if (ending(mod.handle) || is_terminal(order.status) || order.status == OrderStatus::kUnknown) {
+  // No modify out: the OMS has taken an answer for this one before it was sent (a late or repeated one, or
+  // recover()'s), so the order is no longer what the gate judged. Dropped, with nothing more to record. A
+  // fill or a cancel leaves modify_out set.
+  if (!order.modify_out || ending(mod.handle) || is_terminal(order.status) ||
+      order.status == OrderStatus::kUnknown) {
     withdraw_modify(mod, kModifyWithdrawn);
     return true;
   }
