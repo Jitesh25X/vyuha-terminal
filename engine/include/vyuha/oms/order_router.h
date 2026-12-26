@@ -55,7 +55,8 @@ struct BrokerOrderView {
   std::string broker_order_id{};  // NOLINT(readability-redundant-member-init)
   // What the broker says the order now is. 0 or empty: the adapter didn't say. A modify changes these.
   // Adapters should report all three. Restart recovery fails closed on them (ADR-029, amended a third time):
-  // for an order the broker still has working, a price or trigger different from ours holds it, and for one
+  // for an order the broker still has working, a price or trigger different from ours holds it, UNKNOWN ones
+  // included (and any price or trigger on an order type that has none is different), and for one
   // restored mid-change (MODIFY_PENDING, CANCEL_PENDING or PARTIALLY_FILLED) a missing qty, or a missing
   // price or trigger its order type has, holds it too (RECON_MISMATCH, still reachable by cancel_all).
   std::int32_t qty{0};
@@ -249,7 +250,9 @@ class OrderRouter {
   //    the request then, or it waits past queue_max_age, it is dropped (modifies_dropped), never sent.
   // poll sends it once its request is durable, with a token from the account's per-exchange budget (D-20).
   // If the OMS takes an answer for it first (an earlier modify's late one, or recover()'s), it is dropped
-  // (modifies_dropped) with nothing more recorded: the order is no longer the one the gate judged.
+  // (modifies_dropped, modifies_answered_unsent) with nothing more recorded: the order is no longer the one
+  // the gate judged. The next poll drops it even if a modify ahead of it can't be sent yet, so its order can
+  // be modified again.
   // A cancel of the order withdraws a modify not yet sent (recorded as a kModifyReject MODIFY_WITHDRAWN) and
   // goes ahead. A cancel while the modify is at the broker is recorded as CANCEL_REQUEST from MODIFY_PENDING
   // (ADR-029) as it goes out, and the modify stays out. Once a cancel is asked (Order::cancel_asked, recorded
@@ -261,6 +264,10 @@ class OrderRouter {
   // refused the request, it waited too long), or after (a cancel, a fill that left nothing to change, queue
   // age, or an answer the OMS had already taken for it).
   [[nodiscard]] std::uint64_t modifies_dropped() const noexcept { return modifies_dropped_; }
+  // The ones of those dropped because the OMS already had an answer for them, each logged with its order. Not
+  // one whose order was also ending or had ended, or that was already being withdrawn (a cancel, queue age, a
+  // late fill): that is the reason then, answered or not.
+  [[nodiscard]] std::uint64_t modifies_answered_unsent() const noexcept { return modifies_answered_unsent_; }
   [[nodiscard]] std::uint64_t modifies_sent() const noexcept { return modifies_sent_; }
   // Modify approvals refused as too old or from before a pause; orders' own are in stale_approvals().
   [[nodiscard]] std::uint64_t stale_modify_approvals() const noexcept { return stale_modify_approvals_; }
@@ -345,6 +352,8 @@ class OrderRouter {
   // with `reason` (retried by poll if the sink is full).
   void withdraw_modify(PendingModify& mod, std::string_view reason) noexcept;
   void withdraw_modifies_of(OrderHandle handle) noexcept;
+  // Drops one the OMS took an answer for before it was sent. False, changing nothing, if there is none.
+  bool drop_if_answered(PendingModify& mod) noexcept;
   [[nodiscard]] bool ending(OrderHandle handle) const noexcept;
   [[nodiscard]] std::string_view modify_refusal(OrderHandle handle,
                                                 const risk::ApprovedModify& approved) const noexcept;
@@ -363,6 +372,7 @@ class OrderRouter {
   std::vector<Pending> pending_;
   std::vector<PendingModify> mods_;  // reserved at the OMS's capacity: at most one per order
   std::uint64_t modifies_dropped_{0};
+  std::uint64_t modifies_answered_unsent_{0};
   std::uint64_t modifies_sent_{0};
   std::uint64_t stale_modify_approvals_{0};
   std::uint64_t changed_modify_approvals_{0};

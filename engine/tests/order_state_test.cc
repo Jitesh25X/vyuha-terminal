@@ -767,88 +767,98 @@ TEST(OmsProperty, OnlyListedTransitionsHappenAndEveryOneIsRecorded) {
   std::uint64_t refused_illegal = 0;
   std::uint64_t late_fills = 0;
   std::uint64_t cancel_asked_rows = 0;
-  const bool ok = rc::check(
-      "random event sequences",
-      [&](const std::vector<std::pair<std::uint8_t, std::uint8_t>>& raw, std::uint8_t qty_raw) {
-        const FixedClock clock;
-        RecordingSink sink;
-        Oms oms(sink, clock, 1);
-        const auto handle = oms.create(order_of(1 + (qty_raw % 5)));
-        RC_ASSERT(handle.has_value());
-        std::uint64_t expected_illegal = 0;
-        std::uint64_t expected_mismatches = 0;
-        bool was_unknown = false;
-        // The oracle's own: set by a recorded request, cleared by a refusal.
-        bool cancel_asked = start_walk(oms, *handle, (qty_raw / 5) % 3);
-        for (const auto& [pick, arbitrary] : raw) {
-          const Order before = oms.order(*handle);
-          const OrderEvent event = walk_event(before.status, cancel_asked, pick, arbitrary);
-          const std::size_t events_before = sink.events.size();
-          const EventDetails details = valid_details(before, event);
-          const auto result = oms.apply(*handle, event, details);
-          const Order& after = oms.order(*handle);
-          const bool is_fill = event == E::kPartialFill || event == E::kFill;
-          if (is_fill) {
-            // A fill is a fact: always recorded. Which fill it is comes from the totals, and the list says
-            // what it does.
-            const std::int32_t total = before.filled_qty + details.fill_qty;
-            const OrderEvent actual = total >= before.details.qty ? E::kFill : E::kPartialFill;
-            const auto listing = listed().find({before.status, actual});
-            const bool mismatch = listing == listed().end() || total > before.details.qty;
-            RC_ASSERT(result.has_value());
-            RC_ASSERT(after.status == (listing != listed().end() ? listing->second : before.status));
-            RC_ASSERT(after.filled_qty == std::min(total, before.details.qty));
-            RC_ASSERT(sink.events.back().fill_qty == details.fill_qty);
-            RC_ASSERT((sink.events.back().reason_code.view() == kReconMismatch) == mismatch);
-            expected_mismatches += mismatch ? 1 : 0;
-            late_fills += mismatch ? 1 : 0;
-          } else if (const auto asked_to = asked_row(before.status, event, cancel_asked);
-                     asked_to.has_value()) {
-            // ADR-029 amendment: the PRD's rows that hold while the order's cancel is asked.
-            ++cancel_asked_rows;
-            RC_ASSERT(result.has_value());
-            RC_ASSERT(after.status == *asked_to);
-          } else if (const auto listing = listed().find({before.status, event}); listing == listed().end()) {
-            // The oracle is the PRD's list, not the code under test.
-            ++expected_illegal;
-            ++refused_illegal;
-            RC_ASSERT(!result.has_value());
-            RC_ASSERT(result.error().code == ErrorCode::kIllegalTransition);
-          } else {
-            // Listed events succeed, bar a broker total the order can't hold.
-            const bool unrepresentable = contradictory_total(event, details, before.details.qty);
-            RC_ASSERT(result.has_value() != unrepresentable);
-            if (result.has_value()) {
-              RC_ASSERT(after.status == status_after(listing->second, event, before, after));
-            }
-          }
-          if (result.has_value()) {
-            cancel_asked = still_asked(cancel_asked, event);
-            RC_ASSERT(sink.events.size() == events_before + 1);
-            const OrderEventRecord& e = sink.events.back();
-            RC_ASSERT(says_who_cancelled(event, e));
-            RC_ASSERT(e.from == before.status);
-            RC_ASSERT(e.to == after.status);
-            RC_ASSERT(e.seq == before.seq + 1);
-            RC_ASSERT(after.seq == e.seq);
-            RC_ASSERT(e.filled_qty == after.filled_qty);
-          } else {  // a refused event changes nothing and records nothing
-            RC_ASSERT(sink.events.size() == events_before);
-            RC_ASSERT(after.status == before.status);
-            RC_ASSERT(after.seq == before.seq);
-            RC_ASSERT(after.filled_qty == before.filled_qty);
-          }
-          RC_ASSERT(after.filled_qty >= before.filled_qty);
-          RC_ASSERT(after.filled_qty <= after.details.qty);
-          RC_ASSERT(after.status != kFilled || after.filled_qty == after.details.qty);
-          RC_ASSERT(is_terminal(after.status) || after.cancel_asked == cancel_asked);
-          was_unknown = was_unknown || before.status == kUnknown;
-          RC_ASSERT(!was_unknown || (after.status != kApproved && after.status != kSent));  // never re-sent
+  using Picks = std::vector<std::pair<std::uint8_t, std::uint8_t>>;
+  const auto walk = [&](const Picks& raw, std::uint8_t qty_raw) {
+    const FixedClock clock;
+    RecordingSink sink;
+    Oms oms(sink, clock, 1);
+    const auto handle = oms.create(order_of(1 + (qty_raw % 5)));
+    RC_ASSERT(handle.has_value());
+    std::uint64_t expected_illegal = 0;
+    std::uint64_t expected_mismatches = 0;
+    bool was_unknown = false;
+    // The oracle's own: set by a recorded request, cleared by a refusal.
+    bool cancel_asked = start_walk(oms, *handle, (qty_raw / 5) % 3);
+    for (const auto& [pick, arbitrary] : raw) {
+      const Order before = oms.order(*handle);
+      const OrderEvent event = walk_event(before.status, cancel_asked, pick, arbitrary);
+      const std::size_t events_before = sink.events.size();
+      const EventDetails details = valid_details(before, event);
+      const auto result = oms.apply(*handle, event, details);
+      const Order& after = oms.order(*handle);
+      const bool is_fill = event == E::kPartialFill || event == E::kFill;
+      if (is_fill) {
+        // A fill is a fact: always recorded. Which fill it is comes from the totals, and the list says
+        // what it does.
+        const std::int32_t total = before.filled_qty + details.fill_qty;
+        const OrderEvent actual = total >= before.details.qty ? E::kFill : E::kPartialFill;
+        const auto listing = listed().find({before.status, actual});
+        const bool mismatch = listing == listed().end() || total > before.details.qty;
+        RC_ASSERT(result.has_value());
+        RC_ASSERT(after.status == (listing != listed().end() ? listing->second : before.status));
+        RC_ASSERT(after.filled_qty == std::min(total, before.details.qty));
+        RC_ASSERT(sink.events.back().fill_qty == details.fill_qty);
+        RC_ASSERT((sink.events.back().reason_code.view() == kReconMismatch) == mismatch);
+        expected_mismatches += mismatch ? 1 : 0;
+        late_fills += mismatch ? 1 : 0;
+      } else if (const auto asked_to = asked_row(before.status, event, cancel_asked); asked_to.has_value()) {
+        // ADR-029 amendment: the PRD's rows that hold while the order's cancel is asked.
+        ++cancel_asked_rows;
+        RC_ASSERT(result.has_value());
+        RC_ASSERT(after.status == *asked_to);
+      } else if (const auto listing = listed().find({before.status, event}); listing == listed().end()) {
+        // The oracle is the PRD's list, not the code under test.
+        ++expected_illegal;
+        ++refused_illegal;
+        RC_ASSERT(!result.has_value());
+        RC_ASSERT(result.error().code == ErrorCode::kIllegalTransition);
+      } else {
+        // Listed events succeed, bar a broker total the order can't hold.
+        const bool unrepresentable = contradictory_total(event, details, before.details.qty);
+        RC_ASSERT(result.has_value() != unrepresentable);
+        if (result.has_value()) {
+          RC_ASSERT(after.status == status_after(listing->second, event, before, after));
         }
-        RC_ASSERT(oms.illegal_transitions() == expected_illegal);
-        RC_ASSERT(oms.recon_mismatches() == expected_mismatches);
-      });
-  EXPECT_TRUE(ok);
+      }
+      if (result.has_value()) {
+        cancel_asked = still_asked(cancel_asked, event);
+        RC_ASSERT(sink.events.size() == events_before + 1);
+        const OrderEventRecord& e = sink.events.back();
+        RC_ASSERT(says_who_cancelled(event, e));
+        RC_ASSERT(e.from == before.status);
+        RC_ASSERT(e.to == after.status);
+        RC_ASSERT(e.seq == before.seq + 1);
+        RC_ASSERT(after.seq == e.seq);
+        RC_ASSERT(e.filled_qty == after.filled_qty);
+      } else {  // a refused event changes nothing and records nothing
+        RC_ASSERT(sink.events.size() == events_before);
+        RC_ASSERT(after.status == before.status);
+        RC_ASSERT(after.seq == before.seq);
+        RC_ASSERT(after.filled_qty == before.filled_qty);
+      }
+      RC_ASSERT(after.filled_qty >= before.filled_qty);
+      RC_ASSERT(after.filled_qty <= after.details.qty);
+      RC_ASSERT(after.status != kFilled || after.filled_qty == after.details.qty);
+      RC_ASSERT(is_terminal(after.status) || after.cancel_asked == cancel_asked);
+      was_unknown = was_unknown || before.status == kUnknown;
+      RC_ASSERT(!was_unknown || (after.status != kApproved && after.status != kSent));  // never re-sent
+    }
+    RC_ASSERT(oms.illegal_transitions() == expected_illegal);
+    RC_ASSERT(oms.recon_mismatches() == expected_mismatches);
+  };
+  EXPECT_TRUE(rc::check("random event sequences", walk));
+  // The rows that hold only while a cancel is asked need three picks in a row to go right, and about one seed
+  // in 500 never drew them. So these walks open with them: a recorded cancel of an order for 2 to 5, a
+  // partial fill that moves it off CANCEL_PENDING, then the cancel's answer (either one), and then anything.
+  EXPECT_TRUE(rc::check("random event sequences after a fill during a cancel", [&](const Picks& tail) {
+    constexpr std::uint8_t kFillOrAnswer = 1;  // walk_event's pick while a cancel is asked
+    Picks raw{{kFillOrAnswer, 0}, {kFillOrAnswer, *rc::gen::inRange<std::uint8_t>(0, 2)}};
+    raw.insert(raw.end(), tail.begin(), tail.end());
+    constexpr int kFromRecordedCancel = 2 * 5;  // start_walk's third start; the rest is the qty
+    const std::uint64_t before = cancel_asked_rows;
+    walk(raw, static_cast<std::uint8_t>(kFromRecordedCancel + *rc::gen::inRange(1, 5)));
+    RC_ASSERT(cancel_asked_rows > before);
+  }));
   EXPECT_GT(refused_illegal, 0U);
   EXPECT_GT(late_fills, 0U);
   EXPECT_GT(cancel_asked_rows, 0U);
