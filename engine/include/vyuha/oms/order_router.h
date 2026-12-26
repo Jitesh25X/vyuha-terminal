@@ -127,6 +127,10 @@ inline constexpr std::int64_t kMaxQueueMaxAgeMs = 60'000;
 // ORDER_QUEUE_MAX_AGE_MS: the same rules, 1 to 60,000.
 [[nodiscard]] std::expected<Nanos, Error> parse_queue_max_age_ms(std::string_view text) noexcept;
 
+// OrderRouter::modify's refusal, with kApprovalStale, of an approval whose order isn't as the gate judged it.
+inline constexpr std::string_view kModifyOrderChanged =
+    "router: the order changed since the gate judged the modify";
+
 // What the send queue needs to pace orders (D-20). Core thread.
 class ISendLimits {
  public:
@@ -230,6 +234,10 @@ class OrderRouter {
   //  - The approval must be unspent, for this router's venue, for exactly this order as the OMS has it plus
   //    the change, and no older than the approval limit (R-APPROVAL-STALE, nothing recorded). A slice child
   //    is refused for now. Anything else is kInvalidArgument and changes nothing.
+  //  - The order's qty, price and trigger must still be what the gate judged the change against
+  //    (ApprovedModify::judged). Otherwise it is kApprovalStale with kModifyOrderChanged, with nothing
+  //    recorded or sent (changed_modify_approvals): an approved cut could otherwise go out as a raise once a
+  //    later cut was confirmed. A fill since is not a change: what it leaves to modify is checked below.
   //  - One modify per order: while one is out or queued a second is refused. An order that is ending (cancel
   //    queued, asked or pending) or has ended is refused.
   //  - An OPEN or PARTIALLY_FILLED order has the request recorded now (MODIFY_PENDING): a full sink is
@@ -237,9 +245,11 @@ class OrderRouter {
   //    or trigger change while the log isn't durable; a qty cut is recorded and waits for durability). A
   //    request that is not recorded is never sent.
   //  - A SENT order's modify is held until the ack has moved it to OPEN (D-47), then recorded. If the order
-  //    ends first, or the log refuses the request then, or it waits past queue_max_age, it is dropped
-  //    (modifies_dropped), never sent.
+  //    ends first, or its qty, price or trigger is then no longer what the gate judged, or the log refuses
+  //    the request then, or it waits past queue_max_age, it is dropped (modifies_dropped), never sent.
   // poll sends it once its request is durable, with a token from the account's per-exchange budget (D-20).
+  // If the OMS takes an answer for it first (an earlier modify's late one, or recover()'s), it is dropped
+  // (modifies_dropped) with nothing more recorded: the order is no longer the one the gate judged.
   // A cancel of the order withdraws a modify not yet sent (recorded as a kModifyReject MODIFY_WITHDRAWN) and
   // goes ahead. A cancel while the modify is at the broker is recorded as CANCEL_REQUEST from MODIFY_PENDING
   // (ADR-029) as it goes out, and the modify stays out. Once a cancel is asked (Order::cancel_asked, recorded
@@ -247,13 +257,17 @@ class OrderRouter {
   // kModifyConfirm / kModifyReject.
   [[nodiscard]] std::expected<void, Error> modify(OrderHandle handle, risk::ApprovedModify approved) noexcept;
   [[nodiscard]] std::size_t modifies_queued() const noexcept { return mods_.size(); }
-  // Modifies that were never sent: dropped before they were recorded (the order ended, the log refused the
-  // request, it waited too long), or withdrawn after (a cancel, a fill that left nothing to change, queue
-  // age).
+  // Modifies that were never sent: dropped before they were recorded (the order ended or changed, the log
+  // refused the request, it waited too long), or after (a cancel, a fill that left nothing to change, queue
+  // age, or an answer the OMS had already taken for it).
   [[nodiscard]] std::uint64_t modifies_dropped() const noexcept { return modifies_dropped_; }
   [[nodiscard]] std::uint64_t modifies_sent() const noexcept { return modifies_sent_; }
   // Modify approvals refused as too old or from before a pause; orders' own are in stale_approvals().
   [[nodiscard]] std::uint64_t stale_modify_approvals() const noexcept { return stale_modify_approvals_; }
+  // Modify approvals refused because the order's qty, price or trigger was no longer what the gate judged
+  // (kModifyOrderChanged), at modify or, for a held one, before it was recorded (that one is in
+  // modifies_dropped() too).
+  [[nodiscard]] std::uint64_t changed_modify_approvals() const noexcept { return changed_modify_approvals_; }
 
   // One order's cancel, under the same rules. An order still waiting to be sent is dropped and never goes
   // out. False if there is nothing to cancel.
@@ -321,11 +335,14 @@ class OrderRouter {
   [[nodiscard]] bool may_be_at_broker(OrderHandle handle) const noexcept;
   void drain_cancels(CancelAll& out) noexcept;
   void drain_modifies() noexcept;
+  // Records a held modify's request once its order is acked. False if nothing was recorded: it waits, or it
+  // was dropped.
+  [[nodiscard]] bool record_held(PendingModify& mod, Nanos now) noexcept;
   // Step one queued modify. false: stop the queue for this poll (the adapter is busy, or nothing later is
   // durable either).
   [[nodiscard]] bool advance_modify(PendingModify& mod, Nanos now) noexcept;
-  // Never send it: ends the entry if nothing was recorded, else records kModifyReject with `reason` (retried
-  // by poll if the sink is full).
+  // Never send it: ends the entry if nothing was recorded or its answer is in, else records kModifyReject
+  // with `reason` (retried by poll if the sink is full).
   void withdraw_modify(PendingModify& mod, std::string_view reason) noexcept;
   void withdraw_modifies_of(OrderHandle handle) noexcept;
   [[nodiscard]] bool ending(OrderHandle handle) const noexcept;
@@ -348,6 +365,7 @@ class OrderRouter {
   std::uint64_t modifies_dropped_{0};
   std::uint64_t modifies_sent_{0};
   std::uint64_t stale_modify_approvals_{0};
+  std::uint64_t changed_modify_approvals_{0};
   // Each order at most once, so reserved at the OMS's capacity. Whether the broker has been asked is the
   // OMS's Order::cancel_asked, which the router sets as each cancel goes out.
   std::vector<OrderHandle> cancels_;

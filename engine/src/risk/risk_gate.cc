@@ -294,7 +294,7 @@ ModifyDecision RiskGate::evaluate_modify(GateContext& ctx, const oms::Order& ord
   }
   out.stamp.eval_ns = clock_->monotonic() - out.stamp.monotonic;
   if (!out.rejection.has_value()) {
-    out.approved = ApprovedModify(after, order.broker_order_id, request, out.stamp);
+    out.approved = ApprovedModify(after, order, request, out.stamp);
   }
   return out;
 }

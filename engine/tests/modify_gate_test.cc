@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <exception>  // rapidcheck's headers use std::exception_ptr without including it
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -32,8 +33,10 @@ namespace {
 static_assert(!std::is_default_constructible_v<ApprovedModify>);
 static_assert(!std::is_constructible_v<ApprovedModify, const oms::OrderDetails&>);
 static_assert(!std::is_constructible_v<ApprovedModify, const oms::OrderDetails&, const GateStamp&>);
-static_assert(!std::is_constructible_v<ApprovedModify, const oms::OrderDetails&, const oms::FixedString<40>&,
+static_assert(!std::is_constructible_v<ApprovedModify, const oms::OrderDetails&, const oms::Order&,
                                        const ModifyRequest&, const GateStamp&>);
+// What the gate judged can be read and not changed.
+static_assert(std::is_same_v<decltype(std::declval<ApprovedModify&>().judged()), const ModifyBasis&>);
 static_assert(!std::is_copy_constructible_v<ApprovedModify>);
 static_assert(!std::is_copy_assignable_v<ApprovedModify>);
 static_assert(std::is_final_v<ApprovedModify>);
@@ -685,30 +688,6 @@ TEST(PureCutGate, EveryOtherRuleStillAppliesToACutOnAStaleLtp) {
   EXPECT_EQ(refusal(d.modify(live, {.qty = 4}).rejection), "R-SESSION");
 }
 
-// D-62: R-ORDER-VALUE values a MARKET order at a fresh LTP and an SL-M at the higher of its trigger and a
-// fresh LTP; with a stale one it passes a pure cut of either. More below, from unpriced_order on.
-TEST(PureCutGate, ACutOfAMarketOrSlMOrderPassesOnAFreshAndOnAStaleLtp) {
-  ModDesk d;
-  for (const oms::OrderType type : {oms::OrderType::kMarket, oms::OrderType::kSlM}) {
-    for (const Side side : {Side::kBuy, Side::kSell}) {
-      SCOPED_TRACE(testing::Message()
-                   << "type " << static_cast<int>(type) << ", side " << static_cast<int>(side));
-      OrderDetails details = d.buy(10);
-      details.side = side;
-      details.order_type = type;
-      details.price.reset();
-      if (type == oms::OrderType::kSlM) {
-        details.trigger_price = mirrored(rupees(101), side);
-      }
-      const oms::Order o = d.working(details);
-      d.tick(kEquity, rupees(100), d.clock.monotonic());
-      EXPECT_EQ(refusal(d.modify(o, {.qty = 4}).rejection), "approved");
-      d.clock.advance(kLtpMaxAge + 1);
-      EXPECT_EQ(refusal(d.modify(o, {.qty = 4}).rejection), "approved");
-    }
-  }
-}
-
 // Whatever the order, the market and the band: a pure cut never hears from R-FAT-FINGER, and it is approved
 // whenever nothing else is wrong with it.
 RC_GTEST_PROP(PureCutGate, NeverRefusedOrWarnedByFatFinger, ()) {
@@ -758,7 +737,12 @@ OrderDetails unpriced_order(const ModDesk& d, oms::OrderType type, Side side) {
 }
 
 // Why there is no fresh LTP.
-enum class Outage : std::uint8_t { kStale, kNeverTicked, kPaused };
+enum class Outage : std::uint8_t { kStale, kNeverTicked, kPaused, kZeroLtp, kFutureStamp, kUnstamped };
+constexpr std::string_view outage_name(Outage outage) {
+  constexpr std::array<std::string_view, 6> kNames{"Stale",   "NeverTicked", "Paused",
+                                                   "ZeroLtp", "FutureStamp", "Unstamped"};
+  return kNames.at(static_cast<std::size_t>(outage));
+}
 constexpr std::int64_t kNoTicks = 30;  // the equity's twin, with no tick ever
 
 class CutWithNoLtp : public testing::TestWithParam<std::tuple<oms::OrderType, Side, Outage>> {
@@ -776,10 +760,25 @@ class CutWithNoLtp : public testing::TestWithParam<std::tuple<oms::OrderType, Si
       // gate's first look at the clocks, which a pause is measured from.
       ASSERT_EQ(refusal(desk_.modify(order_, {.qty = 11}).rejection), "approved");
     }
-    if (outage() == Outage::kStale) {
-      desk_.clock.advance(kLtpMaxAge + 1);
-    } else if (outage() == Outage::kPaused) {
-      desk_.clock.step_wall(kPauseGap + 1);  // the tick still looks young, but predates the pause
+    const Nanos now = desk_.clock.monotonic();
+    switch (outage()) {
+      case Outage::kStale:
+        desk_.clock.advance(kLtpMaxAge + 1);
+        break;
+      case Outage::kNeverTicked:
+        break;
+      case Outage::kPaused:
+        desk_.clock.step_wall(kPauseGap + 1);  // the tick still looks young, but predates the pause
+        break;
+      case Outage::kZeroLtp:
+        desk_.tick(kEquity, Price{}, now);
+        break;
+      case Outage::kFutureStamp:
+        desk_.tick(kEquity, rupees(100), now + 1);
+        break;
+      case Outage::kUnstamped:
+        desk_.tick(kEquity, rupees(100), 0);
+        break;
     }
   }
   [[nodiscard]] static oms::OrderType type() { return std::get<0>(GetParam()); }
@@ -831,12 +830,10 @@ INSTANTIATE_TEST_SUITE_P(ModifyGate, CutWithNoLtp,
                          testing::Combine(testing::Values(oms::OrderType::kMarket, oms::OrderType::kSlM),
                                           testing::Values(Side::kBuy, Side::kSell),
                                           testing::Values(Outage::kStale, Outage::kNeverTicked,
-                                                          Outage::kPaused)),
+                                                          Outage::kPaused, Outage::kZeroLtp,
+                                                          Outage::kFutureStamp, Outage::kUnstamped)),
                          [](const testing::TestParamInfo<CutWithNoLtp::ParamType>& info) {
-                           const Outage outage = std::get<2>(info.param);
-                           const std::string why = outage == Outage::kStale         ? "Stale"
-                                                   : outage == Outage::kNeverTicked ? "NeverTicked"
-                                                                                    : "Paused";
+                           const std::string why(outage_name(std::get<2>(info.param)));
                            return std::string(std::get<0>(info.param) == oms::OrderType::kMarket ? "Market"
                                                                                                  : "SlM") +
                                   (std::get<1>(info.param) == Side::kBuy ? "Buy" : "Sell") + why;
@@ -877,21 +874,29 @@ TEST(PureCutGate, ACutOfAMarketOrSlMOrderFacesTheValueAndLotLimitsOnlyOnAFreshLt
   }
 }
 
-TEST(PureCutGate, ACutOfABracketedSlMEntryPassesOnAStaleLtp) {
-  ModDesk d;
-  OrderDetails details = unpriced_order(d, oms::OrderType::kSlM, Side::kBuy);  // trigger 101
-  details.bracket = oms::Bracket{.stop_trigger = rupees(97), .target_price = rupees(104)};
-  const oms::Order o = d.working(details);
-  d.clear_limits(LimitKey::kMaxOrderValue);
-  d.limit(LimitKey::kMaxOrderValue, rupees(404).units());  // 4 at the trigger
-  EXPECT_EQ(refusal(d.modify(o, {.qty = 5}).rejection), "R-ORDER-VALUE");
-  EXPECT_EQ(refusal(d.modify(o, {.qty = 4}).rejection), "approved");
-  d.clock.advance(kLtpMaxAge + 1);
-  const ModifyDecision cut = d.modify(o, {.qty = 5});
-  EXPECT_EQ(refusal(cut.rejection), "approved");
-  EXPECT_EQ(cut.warning_count, 0U);
-  EXPECT_EQ(refusal(d.modify(o, {.qty = 5, .trigger = rupees(101)}).rejection), kBracketBandText);
-  EXPECT_EQ(refusal(d.modify(o, {.qty = 12}).rejection), kBracketBandText);
+TEST(PureCutGate, ACutOfABracketedMarketOrSlMEntryPassesOnAStaleLtp) {
+  for (const oms::OrderType type : {oms::OrderType::kMarket, oms::OrderType::kSlM}) {
+    SCOPED_TRACE(testing::Message() << "type " << static_cast<int>(type));
+    ModDesk d;
+    OrderDetails details = unpriced_order(d, type, Side::kBuy);  // an SL-M's trigger is 101
+    details.bracket = oms::Bracket{.stop_trigger = rupees(97), .target_price = rupees(104)};
+    const oms::Order o = d.working(details);
+    const std::int64_t unit = type == oms::OrderType::kSlM ? 101 : 100;  // its trigger, or the LTP
+    d.clear_limits(LimitKey::kMaxOrderValue);
+    d.limit(LimitKey::kMaxOrderValue, rupees(4 * unit).units());
+    EXPECT_EQ(refusal(d.modify(o, {.qty = 5}).rejection), "R-ORDER-VALUE");
+    EXPECT_EQ(refusal(d.modify(o, {.qty = 4}).rejection), "approved");
+    d.clock.advance(kLtpMaxAge + 1);
+    const ModifyDecision cut = d.modify(o, {.qty = 5});
+    EXPECT_EQ(refusal(cut.rejection), "approved");
+    EXPECT_EQ(cut.warning_count, 0U);
+    // The bracket of a MARKET entry is judged against the market price itself, which there isn't.
+    EXPECT_EQ(refusal(d.modify(o, {.qty = 12}).rejection),
+              type == oms::OrderType::kSlM ? kBracketBandText : "R-DATA-MISSING:mark");
+    if (type == oms::OrderType::kSlM) {
+      EXPECT_EQ(refusal(d.modify(o, {.qty = 5, .trigger = rupees(101)}).rejection), kBracketBandText);
+    }
+  }
 }
 
 // R-ORDER-VALUE on its own, because earlier rules refuse these first in the full chain: the skip is only for
@@ -1020,15 +1025,21 @@ Outcome rule18_of_modify(const ModDesk& d, const OrderDetails& o, bool pure_cut,
   return found->eval(d.ctx, o, facts);
 }
 
-// Paper or live, and with the order in the book's working totals (M2.6) or not (today).
+// Paper or live, with the order in the book's working totals (M2.6) or not (today), and with none or one lot
+// of it filled already.
 struct UncoverSetup {
   bool live{false};
   bool counted{false};
+  std::int32_t filled{0};
 };
-constexpr std::array<UncoverSetup, 4> kUncoverSetups{{{.live = false, .counted = false},
-                                                      {.live = false, .counted = true},
-                                                      {.live = true, .counted = false},
-                                                      {.live = true, .counted = true}}};
+constexpr std::array<UncoverSetup, 8> kUncoverSetups{{{.live = false, .counted = false, .filled = 0},
+                                                      {.live = false, .counted = true, .filled = 0},
+                                                      {.live = true, .counted = false, .filled = 0},
+                                                      {.live = true, .counted = true, .filled = 0},
+                                                      {.live = false, .counted = false, .filled = kOneLot},
+                                                      {.live = false, .counted = true, .filled = kOneLot},
+                                                      {.live = true, .counted = false, .filled = kOneLot},
+                                                      {.live = true, .counted = true, .filled = kOneLot}}};
 
 class CutOfAHedge : public testing::TestWithParam<std::tuple<std::size_t, oms::OrderType>> {
  protected:
@@ -1040,22 +1051,29 @@ class CutOfAHedge : public testing::TestWithParam<std::tuple<std::size_t, oms::O
   [[nodiscard]] static bool has_price() {
     return type() == oms::OrderType::kLimit || type() == oms::OrderType::kSl;
   }
-  // Holds the book and gives the working order for two lots.
+  // Holds the book and gives the order with two lots working. What it has filled already is in its qty, and
+  // in the book: the cover was that much bigger before.
   static oms::Order two_lots(ModDesk& d, const UncoverSetup& setup) {
     add_put_twin(d);
     const UncoverCase& c = test_case();
-    d.fill(c.side == Side::kSell ? Side::kBuy : Side::kSell, 4 * kLot, rupees(100), c.cover);
+    d.fill(c.side == Side::kSell ? Side::kBuy : Side::kSell, (4 * kLot) + setup.filled, rupees(100), c.cover);
+    if (setup.filled != 0) {
+      d.fill(c.side, setup.filled, rupees(100), c.cover);
+    }
     d.fill(Side::kSell, 4 * kLot, rupees(100), c.shorted);
     OrderDetails o = setup.live ? d.live_order() : d.order();
     o.instrument_id = c.cover;
     o.side = c.side;
-    o.qty = 2 * kOneLot;
+    o.qty = (2 * kOneLot) + setup.filled;
     o.order_type = type();
     o.price = has_price() ? mirrored(is_stop() ? rupees(102) : rupees(100), c.side) : std::nullopt;
     o.trigger_price = is_stop() ? mirrored(rupees(101), c.side) : std::nullopt;
-    return setup.counted ? d.working(o) : ModDesk::unseeded(o);
+    const OrderStatus status = setup.filled != 0 ? OrderStatus::kPartiallyFilled : OrderStatus::kOpen;
+    return setup.counted ? d.working(o, status, setup.filled) : ModDesk::unseeded(o, status, setup.filled);
   }
-  // The same order, new, at one lot: what a cut to one lot leaves.
+  // The qty that cuts the order to one lot working.
+  static std::int32_t cut_qty(const oms::Order& order) { return order.filled_qty + kOneLot; }
+  // The same order, new, at one lot: what the cut leaves working.
   static OrderDetails one_lot(const oms::Order& order) {
     OrderDetails o = order.details;
     o.qty = kOneLot;
@@ -1065,7 +1083,8 @@ class CutOfAHedge : public testing::TestWithParam<std::tuple<std::size_t, oms::O
 
 TEST_P(CutOfAHedge, IsApprovedWithNoWarningThoughWhatIsLeftWouldStillUncoverAShort) {
   for (const UncoverSetup& setup : kUncoverSetups) {
-    SCOPED_TRACE(testing::Message() << "live " << setup.live << ", counted " << setup.counted);
+    SCOPED_TRACE(testing::Message() << "live " << setup.live << ", counted " << setup.counted << ", filled "
+                                    << setup.filled);
     ModDesk d;
     const oms::Order o = two_lots(d, setup);
     for (const bool stale : {false, true}) {
@@ -1079,7 +1098,7 @@ TEST_P(CutOfAHedge, IsApprovedWithNoWarningThoughWhatIsLeftWouldStillUncoverASho
       } else {
         EXPECT_EQ(refusal(d.gate.evaluate(d.ctx, one_lot(o)).rejection), kUncoverText);
       }
-      const ModifyDecision cut = d.modify(o, {.qty = kOneLot});
+      const ModifyDecision cut = d.modify(o, {.qty = cut_qty(o)});
       EXPECT_EQ(refusal(cut.rejection), "approved");
       EXPECT_TRUE(cut.approved.has_value());
       EXPECT_EQ(cut.warning_count, 0U);
@@ -1089,34 +1108,36 @@ TEST_P(CutOfAHedge, IsApprovedWithNoWarningThoughWhatIsLeftWouldStillUncoverASho
 
 TEST_P(CutOfAHedge, AnyOtherModifyIsStillRefusedAsUncovering) {
   for (const UncoverSetup& setup : kUncoverSetups) {
-    SCOPED_TRACE(testing::Message() << "live " << setup.live << ", counted " << setup.counted);
+    SCOPED_TRACE(testing::Message() << "live " << setup.live << ", counted " << setup.counted << ", filled "
+                                    << setup.filled);
     ModDesk d;
     const oms::Order o = two_lots(d, setup);
-    EXPECT_EQ(refusal(d.modify(o, {.qty = 3 * kOneLot}).rejection), kUncoverText);  // a raise
+    EXPECT_EQ(refusal(d.modify(o, {.qty = o.details.qty + kOneLot}).rejection), kUncoverText);  // a raise
     if (has_price()) {
       const std::optional<Price> own = o.details.price;
       const std::optional<Price> moved = mirrored(rupees(103), test_case().side);
       EXPECT_EQ(refusal(d.modify(o, {.price = moved}).rejection), kUncoverText);
-      EXPECT_EQ(refusal(d.modify(o, {.qty = kOneLot, .price = own}).rejection), kUncoverText);
-      EXPECT_EQ(refusal(d.modify(o, {.qty = kOneLot, .price = moved}).rejection), kUncoverText);
+      EXPECT_EQ(refusal(d.modify(o, {.qty = cut_qty(o), .price = own}).rejection), kUncoverText);
+      EXPECT_EQ(refusal(d.modify(o, {.qty = cut_qty(o), .price = moved}).rejection), kUncoverText);
     }
     if (is_stop()) {
       const std::optional<Price> own = o.details.trigger_price;
       const std::optional<Price> moved = mirrored(paise(10'150), test_case().side);
       EXPECT_EQ(refusal(d.modify(o, {.trigger = moved}).rejection), kUncoverText);
-      EXPECT_EQ(refusal(d.modify(o, {.qty = kOneLot, .trigger = own}).rejection), kUncoverText);
-      EXPECT_EQ(refusal(d.modify(o, {.qty = kOneLot, .trigger = moved}).rejection), kUncoverText);
+      EXPECT_EQ(refusal(d.modify(o, {.qty = cut_qty(o), .trigger = own}).rejection), kUncoverText);
+      EXPECT_EQ(refusal(d.modify(o, {.qty = cut_qty(o), .trigger = moved}).rejection), kUncoverText);
     }
   }
 }
 
 TEST_P(CutOfAHedge, IsStillRefusedWithNoPositionsLoaded) {
   for (const UncoverSetup& setup : kUncoverSetups) {
-    SCOPED_TRACE(testing::Message() << "live " << setup.live << ", counted " << setup.counted);
+    SCOPED_TRACE(testing::Message() << "live " << setup.live << ", counted " << setup.counted << ", filled "
+                                    << setup.filled);
     ModDesk d;
     const oms::Order o = two_lots(d, setup);
     d.sb.set_positions_loaded(false);
-    EXPECT_EQ(refusal(d.modify(o, {.qty = kOneLot}).rejection), "R-DATA-MISSING:positions");
+    EXPECT_EQ(refusal(d.modify(o, {.qty = cut_qty(o)}).rejection), "R-DATA-MISSING:positions");
     // An earlier rule says so in the full chain; rule 18 does too, asked alone.
     EXPECT_TRUE(names(rule18_of_modify(d, one_lot(o), /*pure_cut=*/true), DataSource::kPositions));
   }
@@ -1270,14 +1291,23 @@ TEST(ModifyGate, TheApprovalHoldsTheOrderAfterTheModifyAndItsIdentity) {
   EXPECT_EQ(a.order().id, details.id);
   EXPECT_EQ(a.broker_order_id().view(), "B1");
   EXPECT_EQ(a.request(), (ModifyRequest{.qty = 7, .price = rupees(101)}));
+  EXPECT_EQ(a.judged(), (ModifyBasis{.qty = 10, .price = rupees(100)}));  // before the modify
   EXPECT_EQ(a.stamp(), out.stamp);
   EXPECT_EQ(a.stamp().ts, d.clock.now());
   EXPECT_FALSE(a.spent());
-  const ApprovedModify moved = std::move(*out.approved);
+  ApprovedModify moved = std::move(*out.approved);
   EXPECT_TRUE(out.approved->spent());
   EXPECT_EQ(out.approved->order().qty, 0);  // nothing sendable is left behind
   EXPECT_TRUE(out.approved->broker_order_id().empty());
+  EXPECT_EQ(out.approved->judged(), ModifyBasis{});
   EXPECT_FALSE(moved.spent());
+  EXPECT_EQ(moved.judged(), (ModifyBasis{.qty = 10, .price = rupees(100)}));
+  // The router's queue moves its entries by assignment.
+  ModifyDecision other = d.modify(o, {.qty = 6});
+  ASSERT_TRUE(other.approved.has_value());
+  *other.approved = std::move(moved);
+  EXPECT_EQ(other.approved->order().qty, 7);
+  EXPECT_EQ(other.approved->judged(), (ModifyBasis{.qty = 10, .price = rupees(100)}));
 }
 
 TEST(ModifyGate, ARejectedModifyChangesNothingAndTheGateIsPure) {
@@ -1315,13 +1345,20 @@ struct PaperDesk : ModDesk {
   GateSendLimits limits{ctx};
   oms::OrderRouter router{oms, sink, *sim_, oms::Venue::kPaper, {.tag_limit = 20, .capacity = 16}, limits};
 
-  // A new order through the gate and the router, then the broker's ack.
-  oms::OrderHandle place(const OrderDetails& details) {
+  // A new order through the gate and the router to the broker, `wait` after its approval. Not acked: SENT.
+  oms::OrderHandle send(const OrderDetails& details, Nanos wait = 0) {
     GateDecision decision = gate.evaluate(ctx, details);
     EXPECT_TRUE(decision.approved.has_value());
     const oms::OrderHandle h = oms.create(details).value();
     EXPECT_TRUE(router.submit(h, std::move(*decision.approved)).has_value());
+    clock.advance(wait);
     EXPECT_EQ(router.poll(), 1U);
+    EXPECT_EQ(oms.order(h).status, OrderStatus::kSent);
+    return h;
+  }
+  // The same, then the broker's ack.
+  oms::OrderHandle place(const OrderDetails& details, Nanos wait = 0) {
+    const oms::OrderHandle h = send(details, wait);
     pump();
     EXPECT_EQ(oms.order(h).status, OrderStatus::kOpen);
     EXPECT_TRUE(sb.add_working(who(), details.instrument_id, details.side, details.qty));  // as M2.6 will
@@ -1388,6 +1425,589 @@ TEST(ModifyEndToEnd, AnApprovedModifyReachesTheSimBrokerAndTheOmsFollowsItsParti
   EXPECT_EQ(d.sim().stats().apply_errors, 0U);
   EXPECT_EQ(d.sim().stats().modifies, 1U);
   EXPECT_GE(d.sim().stats().partial_fills, 3U);
+}
+
+// ---- an approval is good only for the order it was judged against (M2.5c2a-replay) ----
+
+// What a modify can change, as one side holds it.
+struct Terms {
+  std::int32_t qty{0};
+  std::optional<Price> price;
+  std::optional<Price> trigger;
+  bool operator==(const Terms&) const = default;
+};
+Terms terms_of(const OrderDetails& o) { return {.qty = o.qty, .price = o.price, .trigger = o.trigger_price}; }
+
+struct ReplayDesk : PaperDesk {
+  static OrderDetails named(OrderDetails details, std::uint8_t id) {
+    details.id = id_of(id);
+    EXPECT_TRUE(details.client_order_id.assign("replay-" + std::to_string(id)));
+    return details;
+  }
+  [[nodiscard]] Terms at_broker(oms::OrderHandle h) {
+    const auto found = sim().find_by_tag(oms::broker_tag(oms.order(h).details.client_order_id.view(), 20));
+    EXPECT_TRUE(found.has_value() && found->size() == 1U);
+    const oms::BrokerOrderView& view = found->at(0);
+    return {.qty = view.qty, .price = view.price, .trigger = view.trigger_price};
+  }
+  [[nodiscard]] Terms at_oms(oms::OrderHandle h) const { return terms_of(oms.order(h).details); }
+  [[nodiscard]] ApprovedModify approve(oms::OrderHandle h, const ModifyRequest& request) {
+    ModifyDecision decision = gate.evaluate_modify(ctx, oms.order(h), request);
+    EXPECT_EQ(refusal(decision.rejection), "approved");
+    return std::move(decision.approved).value();
+  }
+  // Through the router to the broker, and its confirm back.
+  void confirm(oms::OrderHandle h, ApprovedModify approval) {
+    const Terms want = terms_of(approval.order());
+    const std::uint64_t before = sim().stats().modifies;
+    const auto accepted = router.modify(h, std::move(approval));
+    ASSERT_TRUE(accepted.has_value()) << accepted.error().detail;
+    router.poll();
+    pump();
+    ASSERT_EQ(sim().stats().modifies, before + 1);
+    ASSERT_EQ(at_oms(h), want);
+    ASSERT_EQ(at_broker(h), want);
+    ASSERT_FALSE(oms.order(h).modify_out);
+  }
+  // The approval is young enough, but its order has changed: refused, with nothing recorded, queued or sent.
+  void expect_refused_as_changed(oms::OrderHandle h, ApprovedModify approval) {
+    ASSERT_LE(clock.monotonic() - approval.stamp().monotonic, oms::kDefaultApprovalMaxAge);
+    const Terms order = at_oms(h);
+    const std::size_t events = sink.events.size();
+    const std::uint64_t answered = sim().stats().modifies + sim().stats().modify_rejects;
+    const std::uint64_t counted = router.changed_modify_approvals();
+    const auto result = router.modify(h, std::move(approval));
+    EXPECT_FALSE(result.has_value());
+    if (!result.has_value()) {
+      EXPECT_EQ(result.error().code, ErrorCode::kApprovalStale);
+      EXPECT_EQ(result.error().detail, oms::kModifyOrderChanged);
+    }
+    EXPECT_EQ(router.changed_modify_approvals(), counted + 1);
+    EXPECT_EQ(router.stale_modify_approvals(), 0U);
+    router.poll();
+    pump();
+    EXPECT_EQ(at_oms(h), order);
+    EXPECT_EQ(at_broker(h), order);
+    EXPECT_EQ(sink.events.size(), events);
+    EXPECT_EQ(sim().stats().modifies + sim().stats().modify_rejects, answered);
+    EXPECT_FALSE(oms.order(h).modify_out);
+  }
+};
+
+// An approval taken first, then another that the broker confirms, on an order for 10. Prices and triggers are
+// a buy's.
+struct ReplayCase {
+  std::string_view name;
+  oms::OrderType type{oms::OrderType::kLimit};
+  bool stale{false};  // the LTP is stale from before the order reaches the broker
+  ModifyRequest old_one;
+  ModifyRequest confirmed;
+};
+constexpr std::array<ReplayCase, 14> kReplayCases{{
+    {.name = "LimitCuts", .old_one = {.qty = 5}, .confirmed = {.qty = 3}},
+    {.name = "LimitCutsStaleLtp", .stale = true, .old_one = {.qty = 5}, .confirmed = {.qty = 3}},
+    {.name = "MarketCutsStaleLtp",
+     .type = oms::OrderType::kMarket,
+     .stale = true,
+     .old_one = {.qty = 5},
+     .confirmed = {.qty = 3}},
+    {.name = "SlMCutsStaleLtp",
+     .type = oms::OrderType::kSlM,
+     .stale = true,
+     .old_one = {.qty = 5},
+     .confirmed = {.qty = 3}},
+    {.name = "LimitCutNamingItsPriceThenAReprice",
+     .old_one = {.qty = 5, .price = rupees(99)},
+     .confirmed = {.price = rupees(98)}},
+    {.name = "LimitPureCutThenAReprice", .old_one = {.qty = 5}, .confirmed = {.price = rupees(98)}},
+    {.name = "LimitRepriceThenACut", .old_one = {.price = rupees(98)}, .confirmed = {.qty = 3}},
+    {.name = "LimitRaiseThenACut", .old_one = {.qty = 12}, .confirmed = {.qty = 3}},
+    {.name = "LimitCutThenARaise", .old_one = {.qty = 5}, .confirmed = {.qty = 12}},
+    {.name = "SlCutNamingItsTriggerThenATriggerMove",
+     .type = oms::OrderType::kSl,
+     .old_one = {.qty = 5, .trigger = rupees(101)},
+     .confirmed = {.trigger = paise(10'150)}},
+    {.name = "SlPureCutThenATriggerMove",
+     .type = oms::OrderType::kSl,
+     .old_one = {.qty = 5},
+     .confirmed = {.trigger = paise(10'150)}},
+    {.name = "SlRepriceThenATriggerMove",
+     .type = oms::OrderType::kSl,
+     .old_one = {.price = rupees(103)},
+     .confirmed = {.trigger = paise(10'150)}},
+    {.name = "SlMPureCutThenATriggerMove",
+     .type = oms::OrderType::kSlM,
+     .old_one = {.qty = 5},
+     .confirmed = {.trigger = paise(10'150)}},
+    {.name = "SlMTriggerMoveThenACut",
+     .type = oms::OrderType::kSlM,
+     .old_one = {.trigger = paise(10'150)},
+     .confirmed = {.qty = 3}},
+}};
+
+class ModifyReplay : public testing::TestWithParam<std::tuple<std::size_t, Side>> {
+ protected:
+  [[nodiscard]] static const ReplayCase& test_case() { return kReplayCases.at(std::get<0>(GetParam())); }
+  [[nodiscard]] static Side side() { return std::get<1>(GetParam()); }
+  [[nodiscard]] static ModifyRequest request(const ModifyRequest& buy) {
+    return {.qty = buy.qty, .price = mirrored(buy.price, side()), .trigger = mirrored(buy.trigger, side())};
+  }
+  // 10 of the equity, resting away from the LTP of 100. A MARKET order rests only because the LTP is stale.
+  static oms::OrderHandle place(ReplayDesk& d) {
+    const oms::OrderType type = test_case().type;
+    OrderDetails o = unpriced_order(d, type, side());
+    if (type == oms::OrderType::kLimit) {
+      o.price = mirrored(rupees(99), side());
+    } else if (type == oms::OrderType::kSl) {
+      o.trigger_price = mirrored(rupees(101), side());
+      o.price = mirrored(rupees(102), side());
+    }
+    return d.place(ReplayDesk::named(o, 41), test_case().stale ? kLtpMaxAge + 1 : Nanos{0});
+  }
+};
+
+TEST_P(ModifyReplay, AnApprovalIsRefusedOnceAnotherModifyHasChangedTheOrder) {
+  ReplayDesk d;
+  const oms::OrderHandle h = place(d);
+  ApprovedModify old_one = d.approve(h, request(test_case().old_one));
+  d.clock.advance(oms::kDefaultApprovalMaxAge / 2);
+  ASSERT_NO_FATAL_FAILURE(d.confirm(h, d.approve(h, request(test_case().confirmed))));
+  d.clock.advance(oms::kDefaultApprovalMaxAge / 2);  // still as old as an approval may be
+  d.expect_refused_as_changed(h, std::move(old_one));
+  EXPECT_EQ(d.oms.illegal_transitions(), 0U);
+}
+
+// The control: the same two changes, each approved after the one before it was confirmed.
+TEST_P(ModifyReplay, TheSameModifyApprovedAfterTheChangeIsAccepted) {
+  ReplayDesk d;
+  const oms::OrderHandle h = place(d);
+  ASSERT_NO_FATAL_FAILURE(d.confirm(h, d.approve(h, request(test_case().confirmed))));
+  ModifyRequest again = request(test_case().old_one);
+  if (test_case().stale) {
+    again.qty = 2;  // back up to 5 would be a raise, which needs the fresh LTP
+  }
+  ASSERT_NO_FATAL_FAILURE(d.confirm(h, d.approve(h, again)));
+  EXPECT_EQ(d.router.changed_modify_approvals(), 0U);
+  EXPECT_EQ(d.oms.illegal_transitions(), 0U);
+}
+
+INSTANTIATE_TEST_SUITE_P(ModifyEndToEnd, ModifyReplay,
+                         testing::Combine(testing::Range(std::size_t{0}, kReplayCases.size()),
+                                          testing::Values(Side::kBuy, Side::kSell)),
+                         [](const testing::TestParamInfo<ModifyReplay::ParamType>& info) {
+                           return std::string(kReplayCases.at(std::get<0>(info.param)).name) +
+                                  (std::get<1>(info.param) == Side::kBuy ? "Buy" : "Sell");
+                         });
+
+// D-63 lets a cut be approved that still uncovers a short, so a replayed one would go out as a raise that
+// does: a hedge sell of three lots, with the shorts opened after it was placed.
+class HedgeReplay : public testing::TestWithParam<std::size_t> {};
+
+TEST_P(HedgeReplay, ACutOfAHedgeCantGoOutAsARaiseThatUncoversAShort) {
+  const UncoverCase& c = kUncoverCases.at(GetParam());
+  ReplayDesk d;
+  add_put_twin(d);
+  d.fill(c.side == Side::kSell ? Side::kBuy : Side::kSell, 4 * kLot, rupees(100), c.cover);
+  OrderDetails o = d.order();
+  o.instrument_id = c.cover;
+  o.side = c.side;
+  o.qty = 3 * kOneLot;
+  o.price = c.side == Side::kBuy ? rupees(99) : rupees(101);  // rests away from the LTP of 100
+  const oms::OrderHandle h = d.place(ReplayDesk::named(o, 42));
+  d.fill(Side::kSell, 4 * kLot, rupees(100), c.shorted);
+
+  ApprovedModify to_two = d.approve(h, {.qty = 2 * kOneLot});
+  ASSERT_NO_FATAL_FAILURE(d.confirm(h, d.approve(h, {.qty = kOneLot})));
+  // Asked for now, it is a raise that the gate refuses.
+  EXPECT_EQ(refusal(d.gate.evaluate_modify(d.ctx, d.oms.order(h), {.qty = 2 * kOneLot}).rejection),
+            kUncoverText);
+  d.expect_refused_as_changed(h, std::move(to_two));
+  EXPECT_EQ(d.oms.illegal_transitions(), 0U);
+}
+
+INSTANTIATE_TEST_SUITE_P(ModifyEndToEnd, HedgeReplay, testing::Range(std::size_t{0}, kUncoverCases.size()),
+                         [](const testing::TestParamInfo<std::size_t>& info) {
+                           return std::string(kUncoverCases.at(info.param).name);
+                         });
+
+TEST(ModifyEndToEnd, AnApprovalForAnotherOrderSaysSoWhateverEitherOrderIsNow) {
+  ReplayDesk d;
+  OrderDetails details = d.buy(10);
+  details.price = rupees(99);
+  const oms::OrderHandle a = d.place(ReplayDesk::named(details, 43));
+  d.clock.advance(2 * kNanosPerSecond);  // past the R-DUP window
+  const oms::OrderHandle b = d.place(ReplayDesk::named(details, 44));
+  const auto expect_other = [&](ApprovedModify approval) {
+    const std::size_t events = d.sink.events.size();
+    const auto result = d.router.modify(b, std::move(approval));
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error().code, ErrorCode::kInvalidArgument);
+    EXPECT_EQ(result.error().detail, "router: the modify approval is for another order");
+    EXPECT_EQ(d.sink.events.size(), events);
+  };
+  expect_other(d.approve(a, {.qty = 5}));  // the two are alike but for their ids
+  ApprovedModify for_a = d.approve(a, {.qty = 5});
+  ASSERT_NO_FATAL_FAILURE(d.confirm(b, d.approve(b, {.qty = 3})));
+  expect_other(std::move(for_a));  // and now they differ in qty too
+  EXPECT_EQ(d.router.changed_modify_approvals(), 0U);
+}
+
+TEST(ModifyEndToEnd, AFillSinceTheApprovalIsNotAChange) {
+  ReplayDesk d;
+  OrderDetails details = d.buy(12);
+  details.price = rupees(99);
+  const oms::OrderHandle h = d.place(ReplayDesk::named(details, 45));
+  ApprovedModify to_eight = d.approve(h, {.qty = 8});
+  ApprovedModify to_four = d.approve(h, {.qty = 4});
+  d.market_tick(kEquity, paise(9'895));  // through 99: one chunk of 4
+  d.pump();
+  ASSERT_EQ(d.oms.order(h).filled_qty, 4);
+  d.market_tick(kEquity, rupees(100));  // so the modify's own look at the market fills nothing
+
+  // Nothing would be left to work: refused by the OMS as before, and not as a changed order.
+  const std::size_t events = d.sink.events.size();
+  const auto late = d.router.modify(h, std::move(to_four));
+  ASSERT_FALSE(late.has_value());
+  EXPECT_EQ(late.error().code, ErrorCode::kInvalidArgument);
+  EXPECT_EQ(d.sink.events.size(), events);
+
+  ASSERT_NO_FATAL_FAILURE(d.confirm(h, std::move(to_eight)));
+  EXPECT_EQ(d.oms.order(h).filled_qty, 4);
+  EXPECT_EQ(d.oms.order(h).status, OrderStatus::kPartiallyFilled);
+  EXPECT_EQ(d.router.changed_modify_approvals(), 0U);
+}
+
+// Another modify the broker confirmed that didn't go through this router. Nothing does that today (see
+// OrderRouter::record_held): it stands for any way the order's values could change under a held modify.
+void change_behind_the_router(PaperDesk& d, oms::OrderHandle h, const ModifyRequest& to) {
+  ASSERT_TRUE(d.oms
+                  .apply(h, oms::OrderEvent::kModifyRequest,
+                         {.modified_qty = to.qty, .modified_price = to.price, .modified_trigger = to.trigger})
+                  .has_value());
+  ASSERT_TRUE(d.oms.apply(h, oms::OrderEvent::kModifyConfirm).has_value());
+}
+
+TEST(ModifyEndToEnd, AHeldModifyIsDroppedUnrecordedIfTheOrderChangedBeforeItCouldBeRecorded) {
+  for (const ModifyRequest& change : {ModifyRequest{.qty = 3}, ModifyRequest{.price = rupees(98)}}) {
+    SCOPED_TRACE(testing::Message() << "qty " << change.qty);
+    ReplayDesk d;
+    OrderDetails details = d.buy(10);
+    details.price = rupees(99);
+    const oms::OrderHandle h = d.send(ReplayDesk::named(details, 46));
+    ASSERT_TRUE(d.router.modify(h, d.approve(h, {.qty = 5})).has_value());
+    EXPECT_EQ(d.router.modifies_queued(), 1U);
+    d.pump();  // the ack
+    ASSERT_EQ(d.oms.order(h).status, OrderStatus::kOpen);
+    ASSERT_NO_FATAL_FAILURE(change_behind_the_router(d, h, change));
+    const Terms changed = d.at_oms(h);
+    const std::size_t events = d.sink.events.size();
+
+    d.router.poll();
+    d.pump();
+    EXPECT_EQ(d.router.modifies_queued(), 0U);
+    EXPECT_EQ(d.router.changed_modify_approvals(), 1U);
+    EXPECT_EQ(d.router.modifies_dropped(), 1U);
+    EXPECT_EQ(d.router.modifies_sent(), 0U);
+    EXPECT_EQ(d.sink.events.size(), events);
+    EXPECT_EQ(d.at_oms(h), changed);
+    EXPECT_EQ(d.at_broker(h).qty, 10);  // the sim never heard of either
+    EXPECT_EQ(d.sim().stats().modifies, 0U);
+  }
+}
+
+TEST(ModifyEndToEnd, AHeldModifyOfAnUnchangedOrderIsRecordedAndSentAfterTheAckAndAFill) {
+  ReplayDesk d;
+  OrderDetails details = d.buy(12);
+  details.price = rupees(99);
+  const oms::OrderHandle h = d.send(ReplayDesk::named(details, 47));
+  ASSERT_TRUE(d.router.modify(h, d.approve(h, {.qty = 8})).has_value());
+  d.market_tick(kEquity, paise(9'895));  // a chunk of 4
+  d.pump();
+  ASSERT_EQ(d.oms.order(h).filled_qty, 4);
+  d.market_tick(kEquity, rupees(100));
+  d.router.poll();
+  d.pump();
+  EXPECT_EQ(d.oms.order(h).details.qty, 8);
+  EXPECT_EQ(d.at_broker(h).qty, 8);
+  EXPECT_EQ(d.router.modifies_sent(), 1U);
+  EXPECT_EQ(d.router.changed_modify_approvals(), 0U);
+}
+
+// A recorded modify waits for its request to be durable and for a token. If the OMS takes an answer for it
+// meanwhile, the order is no longer the one it was judged against, and it is never sent.
+struct AnsweredDesk : ReplayDesk {
+  oms::OrderHandle h{0};
+  AnsweredDesk() {
+    OrderDetails details = buy(10);
+    details.price = rupees(99);
+    h = place(named(details, 49));
+  }
+  // Recorded, and not polled, so not sent.
+  void record(const ModifyRequest& request) {
+    const std::uint64_t sent = router.modifies_sent();
+    ASSERT_TRUE(router.modify(h, approve(h, request)).has_value());
+    ASSERT_EQ(oms.order(h).status, OrderStatus::kModifyPending);
+    ASSERT_EQ(router.modifies_sent(), sent);
+  }
+  // The OMS has the answer. What is left is dropped, with nothing recorded or sent, and the two sides agree.
+  void expect_dropped(std::int32_t qty) {
+    ASSERT_FALSE(oms.order(h).modify_out);
+    const std::size_t events = sink.events.size();
+    const std::uint64_t sent = router.modifies_sent();
+    const std::uint64_t dropped = router.modifies_dropped();
+    router.poll();
+    pump();
+    router.poll();
+    EXPECT_EQ(router.modifies_sent(), sent);
+    EXPECT_EQ(router.modifies_dropped(), dropped + 1);
+    EXPECT_EQ(router.modifies_queued(), 0U);
+    EXPECT_EQ(sink.events.size(), events);
+    EXPECT_EQ(at_oms(h).qty, qty);
+    EXPECT_EQ(at_broker(h).qty, qty);
+    EXPECT_EQ(oms.illegal_transitions(), 0U);
+  }
+};
+
+TEST(ModifyEndToEnd, ALateConfirmOfAnEarlierCutStopsTheRecordedOneFromGoingOutAsARaise) {
+  AnsweredDesk d;
+  // The broker applies a cut to 3, but it is recorded as rejected: the OMS still has 10.
+  ASSERT_NO_FATAL_FAILURE(d.record({.qty = 3}));
+  d.router.poll();
+  ASSERT_EQ(d.at_broker(d.h).qty, 3);
+  while (d.sim().peek_event() != nullptr) {
+    d.sim().discard_event();
+  }
+  ASSERT_TRUE(d.oms.apply(d.h, oms::OrderEvent::kModifyReject, {.reason_code = "TIMEOUT"}).has_value());
+  ASSERT_EQ(d.at_oms(d.h).qty, 10);
+
+  d.ctx.kill.block(KillSwitch::Scope::kAccount, kAccount);
+  ASSERT_NO_FATAL_FAILURE(d.record({.qty = 5}));  // a pure cut of 10 passes a kill
+  ASSERT_TRUE(d.oms.apply(d.h, oms::OrderEvent::kModifyConfirm, {.modified_qty = 3}).has_value());
+  d.expect_dropped(3);
+}
+
+TEST(ModifyEndToEnd, ARecordedModifyIsNotSentAfterARecoverSettledItsOrder) {
+  for (const std::int32_t qty : {5, 15}) {
+    SCOPED_TRACE(testing::Message() << "qty " << qty);
+    AnsweredDesk d;
+    ASSERT_NO_FATAL_FAILURE(d.record({.qty = qty}));
+    static_cast<void>(d.router.recover(d.h, d.sim()));  // the broker's book, still at 10, is the answer
+    d.expect_dropped(10);
+  }
+}
+
+TEST(ModifyEndToEnd, ARecordedRaiseIsNotSentAfterAReject) {
+  AnsweredDesk d;
+  ASSERT_NO_FATAL_FAILURE(d.record({.qty = 15}));
+  ASSERT_TRUE(d.oms.apply(d.h, oms::OrderEvent::kModifyReject, {.reason_code = "RMS"}).has_value());
+  d.expect_dropped(10);
+}
+
+// The control: a fill moves the status on while the modify is still unanswered, and it is sent.
+TEST(ModifyEndToEnd, ARecordedModifyIsStillSentAfterAFillMovedTheStatus) {
+  AnsweredDesk d;
+  ASSERT_NO_FATAL_FAILURE(d.record({.qty = 8}));
+  d.market_tick(kEquity, paise(9'895));  // a chunk of 4
+  d.pump();
+  d.market_tick(kEquity, rupees(100));
+  ASSERT_EQ(d.oms.order(d.h).status, OrderStatus::kPartiallyFilled);
+  ASSERT_TRUE(d.oms.order(d.h).modify_out);
+  d.router.poll();
+  d.pump();
+  EXPECT_EQ(d.router.modifies_sent(), 1U);
+  EXPECT_EQ(d.router.modifies_dropped(), 0U);
+  EXPECT_EQ(d.at_oms(d.h).qty, 8);
+  EXPECT_EQ(d.at_broker(d.h).qty, 8);
+}
+
+TEST(ModifyEndToEnd, AnApprovalBothChangedAndTooOldCountsOnlyAsChanged) {
+  AnsweredDesk d;
+  ApprovedModify old_one = d.approve(d.h, {.qty = 5});
+  ASSERT_NO_FATAL_FAILURE(d.confirm(d.h, d.approve(d.h, {.qty = 3})));
+  d.clock.advance(oms::kDefaultApprovalMaxAge + 1);
+  const auto result = d.router.modify(d.h, std::move(old_one));
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().detail, oms::kModifyOrderChanged);
+  EXPECT_EQ(d.router.changed_modify_approvals(), 1U);
+  EXPECT_EQ(d.router.stale_modify_approvals(), 0U);
+}
+
+// Random approvals, sends, broker answers, fills and changes from elsewhere. The test keeps its own copy of
+// the order's values, from the event log alone, and of what they were at each approval (by its stamp).
+class ReplaySequence {
+ public:
+  struct Totals {
+    int recorded{0};
+    int refused{0};
+    int dropped{0};
+    int filled{0};
+    int strays{0};
+  };
+  explicit ReplaySequence(Totals& totals) : totals_(&totals) {
+    d_.ctx.accounts.find(kAccount)->ops_cap = oms::kMaxOpsCap;
+    OrderDetails o = d_.buy(kFirst.qty);
+    o.order_type = oms::OrderType::kSl;
+    o.price = kFirst.price;
+    o.trigger_price = kFirst.trigger;
+    h_ = d_.send(ReplayDesk::named(o, 48));  // unacked: the first modifies are held
+  }
+  // A modify held for the ack, then a change before the poll that would record it: rare by chance alone.
+  void hold_then_change() {
+    approve();
+    if (!held_.empty()) {
+      send();
+    }
+    d_.pump();
+    change();
+    check_events();
+  }
+  void step() {
+    d_.clock.advance(kNanosPerSecond / 100);  // 10 ms, so each approval has its own stamp
+    d_.tick(kEquity, rupees(100), d_.clock.monotonic());
+    const auto action =
+        *rc::gen::weightedElement<int>({{12, 0}, {12, 1}, {8, 2}, {8, 3}, {1, 4}, {4, 5}, {3, 6}});
+    if (action == 0) {
+      approve();
+    } else if (action == 1 && !held_.empty()) {
+      send();
+    } else if (action == 2) {
+      poll();
+    } else if (action == 3) {
+      d_.pump();
+    } else if (action == 4) {
+      d_.market_tick(kEquity, paise(10'101));  // through the trigger: a chunk of 4 fills
+      d_.market_tick(kEquity, rupees(100));
+    } else if (action == 5) {
+      change();
+    } else if (action == 6) {
+      stray_answer();
+    }
+    check_events();
+  }
+  [[nodiscard]] bool working() const { return !oms::is_terminal(d_.oms.order(h_).status); }
+  void finish() {
+    totals_->filled += d_.oms.order(h_).filled_qty > 0 ? 1 : 0;
+    RC_ASSERT(d_.oms.illegal_transitions() == 0U);
+  }
+
+ private:
+  static constexpr Terms kFirst{.qty = 12, .price = rupees(102), .trigger = rupees(101)};
+
+  static ModifyRequest random_request() {
+    ModifyRequest r;
+    const auto what = *rc::gen::inRange(1, 8);
+    r.qty = (what & 1) != 0 ? *rc::gen::inRange<std::int32_t>(1, 20) : 0;
+    if ((what & 2) != 0) {
+      r.price = *rc::gen::element(rupees(102), paise(10'250), rupees(103));
+    }
+    if ((what & 4) != 0) {
+      r.trigger = *rc::gen::element(rupees(101), paise(10'150));
+    }
+    return r;
+  }
+  void approve() {
+    d_.ctx.accounts.find(kAccount)->ops = {};  // the gate's own budget isn't the point here
+    ModifyDecision decision = d_.gate.evaluate_modify(d_.ctx, d_.oms.order(h_), random_request());
+    if (decision.approved.has_value()) {
+      judged_[decision.approved->stamp().monotonic] = model_;
+      held_.push_back(std::move(*decision.approved));
+    }
+  }
+  void send() {
+    const auto i = *rc::gen::inRange<std::size_t>(0, held_.size());
+    ApprovedModify approval = std::move(held_[i]);
+    held_.erase(held_.begin() + static_cast<std::ptrdiff_t>(i));
+    const Terms judged = judged_.at(approval.stamp().monotonic);
+    const auto result = d_.router.modify(h_, std::move(approval));
+    if (!result.has_value()) {
+      const bool as_changed = result.error().detail == oms::kModifyOrderChanged;
+      RC_ASSERT(result.error().detail != "router: the modify approval is for another order");
+      RC_ASSERT(!as_changed || judged != model_);  // never refused as changed when it isn't
+      totals_->refused += as_changed ? 1 : 0;
+    } else if (d_.oms.order(h_).status == OrderStatus::kSent) {
+      waiting_ = judged;  // held for the ack
+    }
+  }
+  void poll() {
+    const std::uint64_t before = d_.router.changed_modify_approvals();
+    const std::uint64_t sent = d_.router.modifies_sent();
+    d_.router.poll();
+    // What went out is still unanswered: the broker's own answers are only applied by pump().
+    RC_ASSERT(d_.router.modifies_sent() == sent || d_.oms.order(h_).modify_out);
+    if (d_.router.changed_modify_approvals() != before) {
+      RC_ASSERT(waiting_.has_value() && *waiting_ != model_);
+      ++totals_->dropped;
+    }
+    if (d_.oms.order(h_).status != OrderStatus::kSent) {
+      waiting_.reset();  // recorded or dropped
+    }
+  }
+  void change() {
+    const oms::Order& o = d_.oms.order(h_);
+    const std::int32_t qty = o.filled_qty + *rc::gen::inRange<std::int32_t>(1, 10);
+    if (o.status == OrderStatus::kOpen && !o.modify_out) {
+      ASSERT_NO_FATAL_FAILURE(change_behind_the_router(d_, h_, {.qty = qty}));
+    }
+  }
+  // An answer the OMS takes for the modify that is out, sent or not: a late or repeated one, or a recover().
+  void stray_answer() {
+    if (!d_.oms.order(h_).modify_out) {
+      return;
+    }
+    const bool confirmed = *rc::gen::arbitrary<bool>();
+    const auto qty = *rc::gen::inRange<std::int32_t>(1, 20);
+    const auto applied = confirmed
+                             ? d_.oms.apply(h_, oms::OrderEvent::kModifyConfirm, {.modified_qty = qty})
+                             : d_.oms.apply(h_, oms::OrderEvent::kModifyReject, {.reason_code = "STRAY"});
+    RC_ASSERT(applied.has_value());
+    ++totals_->strays;
+  }
+  // Every request recorded since the last look, against the order's values just before it.
+  void check_events() {
+    for (; seen_ < d_.sink.events.size(); ++seen_) {
+      const oms::OrderEventRecord& e = d_.sink.events[seen_];
+      if (e.to == OrderStatus::kModifyPending && e.gate.has_value()) {
+        RC_ASSERT(judged_.at(e.gate->monotonic) == model_);
+        ++totals_->recorded;
+      }
+      if (e.modify.applied) {
+        model_.qty = e.modify.row_qty != 0 ? e.modify.row_qty : model_.qty;
+        model_.price = e.modify.price.has_value() ? e.modify.price : model_.price;
+        model_.trigger = e.modify.trigger.has_value() ? e.modify.trigger : model_.trigger;
+      }
+    }
+  }
+
+  Totals* totals_;
+  ReplayDesk d_;
+  oms::OrderHandle h_{0};
+  Terms model_{kFirst};
+  std::map<Nanos, Terms> judged_;
+  std::vector<ApprovedModify> held_;
+  std::size_t seen_{0};
+  std::optional<Terms> waiting_;  // what the held modify was judged against
+};
+
+TEST(ModifyEndToEnd, NoModifyIsEverRecordedThatWasJudgedAgainstOtherValues) {
+  ReplaySequence::Totals totals;
+  const bool ok = rc::check([&] {
+    ReplaySequence run(totals);
+    if (*rc::gen::arbitrary<bool>()) {
+      run.hold_then_change();
+    }
+    const auto steps = *rc::gen::inRange(60, 150);
+    for (int i = 0; i < steps && run.working(); ++i) {
+      run.step();
+    }
+    run.finish();
+  });
+  EXPECT_TRUE(ok);
+  // Not vacuous: far above these in practice.
+  EXPECT_GT(totals.recorded, 100);
+  EXPECT_GT(totals.refused, 20);
+  EXPECT_GT(totals.dropped, 0);
+  EXPECT_GT(totals.filled, 0);
+  EXPECT_GT(totals.strays, 0);
 }
 
 }  // namespace

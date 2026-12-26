@@ -95,6 +95,7 @@ set(VYUHA_COMPILE_FAIL_CASES
     "MODIFY_CONSTRUCT=private" "MODIFY_BRACE=private" "MODIFY_DEFAULT=deleted" "MODIFY_COPY=deleted"
     "MODIFY_DERIVE=final" "MODIFY_BITCAST=bit_cast|trivially" "MODIFY_SEND_DETAILS=conver"
     "MODIFY_SEND_ORDER=conver" "MODIFY_SEND_REQUEST=conver" "MODIFY_ROUTER_DETAILS=conver"
+    "MODIFY_REJUDGE=no viable|passing|discards" "MODIFY_REJUDGE_MEMBER=private"
     "MODIFY_ROUTER_REQUEST=conver" "MODIFY_ROUTER_WITHOUT_APPROVAL=too few arguments|no matching")
 foreach(entry IN LISTS VYUHA_COMPILE_FAIL_CASES)
   string(REPLACE "=" ";" parts "${entry}")

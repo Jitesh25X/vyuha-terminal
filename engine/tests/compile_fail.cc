@@ -21,6 +21,7 @@ using vyuha::oms::OrderRouter;
 using vyuha::risk::ApprovedModify;
 using vyuha::risk::ApprovedOrder;
 using vyuha::risk::GateStamp;
+using vyuha::risk::ModifyBasis;
 using vyuha::risk::ModifyRequest;
 using vyuha::risk::RiskGate;
 using vyuha::risk::Rule;
@@ -35,6 +36,7 @@ struct ModifyBytes {
   OrderDetails d;
   vyuha::oms::FixedString<40> b;
   ModifyRequest r;
+  ModifyBasis j;
   GateStamp s;
   bool spent;
 };
@@ -83,10 +85,10 @@ void probe(IOrderSender& sender, OrderRouter& router, const Order& order, const 
   const auto forged = std::bit_cast<ApprovedOrder>(raw);  // invariant-allow: compile-fail fixture
   static_cast<void>(forged);
 #elif defined(VYUHA_CASE_MODIFY_CONSTRUCT)
-  const ApprovedModify forged(details, vyuha::oms::FixedString<40>{}, request, stamp);
+  const ApprovedModify forged(details, order, request, stamp);
   static_cast<void>(forged);
 #elif defined(VYUHA_CASE_MODIFY_BRACE)
-  const ApprovedModify forged{details, vyuha::oms::FixedString<40>{}, request, stamp};
+  const ApprovedModify forged{details, order, request, stamp};
   static_cast<void>(forged);
 #elif defined(VYUHA_CASE_MODIFY_DEFAULT)
   const ApprovedModify forged;
@@ -95,9 +97,13 @@ void probe(IOrderSender& sender, OrderRouter& router, const Order& order, const 
   const ApprovedModify copy = modify_approval;
   static_cast<void>(copy);
 #elif defined(VYUHA_CASE_MODIFY_BITCAST)
-  const ModifyBytes raw{details, {}, request, stamp, false};
+  const ModifyBytes raw{details, {}, request, {}, stamp, false};
   const auto forged = std::bit_cast<ApprovedModify>(raw);  // invariant-allow: compile-fail fixture
   static_cast<void>(forged);
+#elif defined(VYUHA_CASE_MODIFY_REJUDGE)
+  modify_approval.judged() = ModifyBasis{};  // what the gate judged can't be changed to fit the order
+#elif defined(VYUHA_CASE_MODIFY_REJUDGE_MEMBER)
+  modify_approval.judged_ = ModifyBasis{};
 #elif defined(VYUHA_CASE_MODIFY_SEND_DETAILS)
   static_cast<void>(sender.modify(details));
 #elif defined(VYUHA_CASE_MODIFY_SEND_ORDER)
