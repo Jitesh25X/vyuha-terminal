@@ -464,14 +464,17 @@ Outcome order_value(const GateContext& ctx, const OrderDetails& o, const GateFac
   // A limit or stop-limit is valued at its price, a MARKET order at the LTP. A stop-market can fill at the
   // market, so it takes the higher of its trigger and the LTP: a low trigger can't understate it.
   std::optional<Price> at = o.price;
-  if (o.order_type == OrderType::kMarket || o.order_type == OrderType::kSlM) {
+  const bool at_market = o.order_type == OrderType::kMarket || o.order_type == OrderType::kSlM;
+  if (at_market) {
     at = fresh_ltp(ctx, o.instrument_id, f.monotonic);
     if (o.order_type == OrderType::kSlM && at.has_value() && o.trigger_price.has_value()) {
       at = std::max(*at, *o.trigger_price);
     }
   }
   if (!at.has_value()) {
-    return reject();
+    // No fresh LTP to value a MARKET or SL-M order at. A pure quantity cut can only reduce the order's own
+    // size, so a feed outage must not leave cancelling as the only way to shrink it (D-62).
+    return f.pure_cut && at_market ? Outcome{} : reject();
   }
   const Wide notional = Wide{o.qty} * at->units();
   const Outcome by_value =
