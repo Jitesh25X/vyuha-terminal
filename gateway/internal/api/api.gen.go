@@ -84,6 +84,24 @@ func (e CheckStatus) Valid() bool {
 	}
 }
 
+// Defines values for DataJobKind.
+const (
+	DataJobKindBars           DataJobKind = "bars"
+	DataJobKindOptionsExpired DataJobKind = "options_expired"
+)
+
+// Valid indicates whether the value is a known member of the DataJobKind enum.
+func (e DataJobKind) Valid() bool {
+	switch e {
+	case DataJobKindBars:
+		return true
+	case DataJobKindOptionsExpired:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for DataJobRequestInterval.
 const (
 	DataJobRequestIntervalDay      DataJobRequestInterval = "day"
@@ -168,6 +186,45 @@ func (e DatasetSource) Valid() bool {
 	case DatasetSourceUpstox:
 		return true
 	case DatasetSourceZerodha:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for ExpiredOptionsDatasetSource.
+const (
+	ExpiredOptionsDatasetSourceSim     ExpiredOptionsDatasetSource = "sim"
+	ExpiredOptionsDatasetSourceUpstox  ExpiredOptionsDatasetSource = "upstox"
+	ExpiredOptionsDatasetSourceZerodha ExpiredOptionsDatasetSource = "zerodha"
+)
+
+// Valid indicates whether the value is a known member of the ExpiredOptionsDatasetSource enum.
+func (e ExpiredOptionsDatasetSource) Valid() bool {
+	switch e {
+	case ExpiredOptionsDatasetSourceSim:
+		return true
+	case ExpiredOptionsDatasetSourceUpstox:
+		return true
+	case ExpiredOptionsDatasetSourceZerodha:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for ExpiredOptionsJobRequestInterval.
+const (
+	ExpiredOptionsJobRequestIntervalDay      ExpiredOptionsJobRequestInterval = "day"
+	ExpiredOptionsJobRequestIntervalN1minute ExpiredOptionsJobRequestInterval = "1minute"
+)
+
+// Valid indicates whether the value is a known member of the ExpiredOptionsJobRequestInterval enum.
+func (e ExpiredOptionsJobRequestInterval) Valid() bool {
+	switch e {
+	case ExpiredOptionsJobRequestIntervalDay:
+		return true
+	case ExpiredOptionsJobRequestIntervalN1minute:
 		return true
 	default:
 		return false
@@ -531,35 +588,66 @@ type DataJob struct {
 	CanCancel bool      `json:"can_cancel"`
 	CreatedAt time.Time `json:"created_at"`
 
-	// Done Chunks finished
+	// DaysBeforeExpiry options_expired: calendar days of candles before each expiry. null for bars
+	DaysBeforeExpiry *int `json:"days_before_expiry"`
+
+	// DaysBeforeFirstBar options_expired: trading days at the start of each expiry's window before any bar, summed over the expiries, which may mean not listed yet or a hole at the broker. null for bars, or not recorded
+	DaysBeforeFirstBar *int `json:"days_before_first_bar"`
+
+	// DaysWithoutBars options_expired: trading days after an expiry's first bar on which no contract had a bar, or with candles only outside the session; all of them if the expiry has no bar. May be above 0 on a done job. null for bars, or not recorded
+	DaysWithoutBars *int `json:"days_without_bars"`
+
+	// Done Chunks finished; options_expired: contracts, those recorded by earlier jobs included
 	Done int `json:"done"`
 
+	// EarliestExpiryListed options_expired: the first expiry Upstox still lists, when the job asked for earlier ones too, which can't be fetched. Otherwise null
+	EarliestExpiryListed *openapi_types.Date `json:"earliest_expiry_listed"`
+
 	// Error CODE: text, or null
-	Error           *string            `json:"error"`
-	From            openapi_types.Date `json:"from"`
-	Id              openapi_types.UUID `json:"id"`
-	InstrumentCount int                `json:"instrument_count"`
-	Interval        string             `json:"interval"`
+	Error *string `json:"error"`
+
+	// From First date; for options_expired the first expiry
+	From openapi_types.Date `json:"from"`
+	Id   openapi_types.UUID `json:"id"`
+
+	// InstrumentCount 1 for options_expired
+	InstrumentCount int         `json:"instrument_count"`
+	Interval        string      `json:"interval"`
+	Kind            DataJobKind `json:"kind"`
 
 	// NewBars Bars added by the latest run only
 	NewBars int64 `json:"new_bars"`
 
 	// RequestedBy Username of whoever started the latest run
-	RequestedBy string             `json:"requested_by"`
-	Status      DataJobStatus      `json:"status"`
-	To          openapi_types.Date `json:"to"`
+	RequestedBy string        `json:"requested_by"`
+	Status      DataJobStatus `json:"status"`
 
-	// Total Chunks in the job
-	Total     int       `json:"total"`
-	UpdatedAt time.Time `json:"updated_at"`
+	// StrikeMax Like strike_min
+	StrikeMax *string `json:"strike_max"`
+
+	// StrikeMin options_expired: rupees, inclusive, a decimal string as stored. null: no limit, or bars
+	StrikeMin *string `json:"strike_min"`
+
+	// To Last date; for options_expired the last expiry
+	To openapi_types.Date `json:"to"`
+
+	// Total Chunks in the job; options_expired: every contract asked for. There it is 0 until this run has listed the contracts, also on a resume, when done may already be above 0. A job that ends before listing keeps 0
+	Total int `json:"total"`
+
+	// Underlying options_expired: the index's trading symbol. null for bars, or if the index isn't in the instrument master
+	Underlying *string   `json:"underlying"`
+	UpdatedAt  time.Time `json:"updated_at"`
 }
+
+// DataJobKind defines model for DataJob.Kind.
+type DataJobKind string
 
 // DataJobRequest defines model for DataJobRequest.
 type DataJobRequest struct {
 	AccountId openapi_types.UUID `json:"account_id"`
 	From      openapi_types.Date `json:"from"`
 
-	// IncludeExpired Expired contracts: true is refused with EXPIRED_NOT_SUPPORTED for now
+	// IncludeExpired true is refused with EXPIRED_NOT_SUPPORTED: expired index options have their own route, /data/jobs/expired-options
 	IncludeExpired *bool                  `json:"include_expired,omitempty"`
 	InstrumentIds  []int64                `json:"instrument_ids"`
 	Interval       DataJobRequestInterval `json:"interval"`
@@ -573,15 +661,21 @@ type DataJobRequestInterval string
 
 // DataJobStarted defines model for DataJobStarted.
 type DataJobStarted struct {
-	// Done Chunks finished by earlier runs of this job
-	Done             int                `json:"done"`
-	EstimatedMinutes float64            `json:"estimated_minutes"`
-	From             openapi_types.Date `json:"from"`
-	JobId            openapi_types.UUID `json:"job_id"`
-	Status           DataJobStatus      `json:"status"`
-	To               openapi_types.Date `json:"to"`
+	// Done Chunks (expired options: contracts) finished by earlier runs of this job
+	Done int `json:"done"`
 
-	// Total Chunks in the job, finished ones included
+	// EstimatedMinutes null: not known yet
+	EstimatedMinutes *float64 `json:"estimated_minutes"`
+
+	// From First date; for expired options the first expiry asked for
+	From   openapi_types.Date `json:"from"`
+	JobId  openapi_types.UUID `json:"job_id"`
+	Status DataJobStatus      `json:"status"`
+
+	// To Last date after clamping; for expired options the last expiry
+	To openapi_types.Date `json:"to"`
+
+	// Total Chunks in the job, finished ones included. 0 for expired options: not known yet
 	Total int `json:"total"`
 }
 
@@ -610,6 +704,58 @@ type DatasetExchange string
 
 // DatasetSource defines model for Dataset.Source.
 type DatasetSource string
+
+// ExpiredOptionsDataset defines model for ExpiredOptionsDataset.
+type ExpiredOptionsDataset struct {
+	// Contracts Contracts recorded as downloaded, strikes that never traded included
+	Contracts int64              `json:"contracts"`
+	Expiry    openapi_types.Date `json:"expiry"`
+
+	// From First bar, stamped as in Dataset
+	From     time.Time                   `json:"from"`
+	Interval string                      `json:"interval"`
+	RowCount int64                       `json:"row_count"`
+	Source   ExpiredOptionsDatasetSource `json:"source"`
+
+	// To Last bar
+	To time.Time `json:"to"`
+
+	// Underlying The index's trading symbol
+	Underlying string `json:"underlying"`
+
+	// UnderlyingId The instrument id the expiry is stored under. After a re-listing it may no longer be the index's current one
+	UnderlyingId int64 `json:"underlying_id"`
+}
+
+// ExpiredOptionsDatasetSource defines model for ExpiredOptionsDataset.Source.
+type ExpiredOptionsDatasetSource string
+
+// ExpiredOptionsJobRequest defines model for ExpiredOptionsJobRequest.
+type ExpiredOptionsJobRequest struct {
+	AccountId openapi_types.UUID `json:"account_id"`
+
+	// DaysBeforeExpiry Calendar days of candles before each expiry. Default 7
+	DaysBeforeExpiry *int `json:"days_before_expiry,omitempty"`
+
+	// ExpiryFrom 2000-01-01 or later, otherwise 422 DOWNLOAD_SPEC_INVALID
+	ExpiryFrom openapi_types.Date `json:"expiry_from"`
+
+	// ExpiryTo Default and latest: the last finished day (IST)
+	ExpiryTo *openapi_types.Date              `json:"expiry_to,omitempty"`
+	Interval ExpiredOptionsJobRequestInterval `json:"interval"`
+
+	// StrikeMax Like strike_min
+	StrikeMax *string `json:"strike_max,omitempty"`
+
+	// StrikeMin Rupees, above 0, inclusive. A decimal string, never a number
+	StrikeMin *string `json:"strike_min,omitempty"`
+
+	// UnderlyingId The index's instrument id
+	UnderlyingId int64 `json:"underlying_id"`
+}
+
+// ExpiredOptionsJobRequestInterval defines model for ExpiredOptionsJobRequest.Interval.
+type ExpiredOptionsJobRequestInterval string
 
 // Health defines model for Health.
 type Health struct {
@@ -905,6 +1051,11 @@ type ListDatasetsParams struct {
 // ListDatasetsParamsInterval defines parameters for ListDatasets.
 type ListDatasetsParamsInterval string
 
+// ListExpiredOptionsDatasetsParams defines parameters for ListExpiredOptionsDatasets.
+type ListExpiredOptionsDatasetsParams struct {
+	Limit *int `form:"limit,omitempty" json:"limit,omitempty"`
+}
+
 // ListDataJobsParams defines parameters for ListDataJobs.
 type ListDataJobsParams struct {
 	Limit *int `form:"limit,omitempty" json:"limit,omitempty"`
@@ -957,6 +1108,9 @@ type ReauthJSONRequestBody = ReauthRequest
 // CreateDataJobJSONRequestBody defines body for CreateDataJob for application/json ContentType.
 type CreateDataJobJSONRequestBody = DataJobRequest
 
+// CreateExpiredOptionsJobJSONRequestBody defines body for CreateExpiredOptionsJob for application/json ContentType.
+type CreateExpiredOptionsJobJSONRequestBody = ExpiredOptionsJobRequest
+
 // ServerInterface represents all server handlers.
 type ServerInterface interface {
 	// Login Password step; returns an mfa_token for the TOTP step
@@ -995,12 +1149,18 @@ type ServerInterface interface {
 	// ListDatasets Bars in the data lake, one row per instrument, interval and source
 	// (GET /data/datasets)
 	ListDatasets(w http.ResponseWriter, r *http.Request, params ListDatasetsParams)
+	// ListExpiredOptionsDatasets Expired index options in the data lake, one row per underlying, expiry, interval and source
+	// (GET /data/datasets/expired-options)
+	ListExpiredOptionsDatasets(w http.ResponseWriter, r *http.Request, params ListExpiredOptionsDatasetsParams)
 	// ListDataJobs Download jobs on accounts the user can see, newest first
 	// (GET /data/jobs)
 	ListDataJobs(w http.ResponseWriter, r *http.Request, params ListDataJobsParams)
 	// CreateDataJob Start a historical download (F-RS-1)
 	// (POST /data/jobs)
 	CreateDataJob(w http.ResponseWriter, r *http.Request)
+	// CreateExpiredOptionsJob Start a download of expired index options (F-RS-1)
+	// (POST /data/jobs/expired-options)
+	CreateExpiredOptionsJob(w http.ResponseWriter, r *http.Request)
 	// GetDataJob One download job with its progress
 	// (GET /data/jobs/{id})
 	GetDataJob(w http.ResponseWriter, r *http.Request, id openapi_types.UUID)
@@ -1396,6 +1556,39 @@ func (siw *ServerInterfaceWrapper) ListDatasets(w http.ResponseWriter, r *http.R
 	handler.ServeHTTP(w, r)
 }
 
+// ListExpiredOptionsDatasets operation middleware
+func (siw *ServerInterfaceWrapper) ListExpiredOptionsDatasets(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params ListExpiredOptionsDatasetsParams
+
+	// ------------- Optional query parameter "limit" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "limit", r.URL.Query(), &params.Limit, runtime.BindQueryParameterOptions{Type: "integer", Format: ""})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "limit"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "limit", Err: err})
+		}
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.ListExpiredOptionsDatasets(w, r, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
 // ListDataJobs operation middleware
 func (siw *ServerInterfaceWrapper) ListDataJobs(w http.ResponseWriter, r *http.Request) {
 
@@ -1434,6 +1627,20 @@ func (siw *ServerInterfaceWrapper) CreateDataJob(w http.ResponseWriter, r *http.
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.CreateDataJob(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// CreateExpiredOptionsJob operation middleware
+func (siw *ServerInterfaceWrapper) CreateExpiredOptionsJob(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.CreateExpiredOptionsJob(w, r)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -1913,9 +2120,11 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/marketdata/candles", wrapper.GetCandles)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/data/jobs", wrapper.ListDataJobs)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/data/jobs", wrapper.CreateDataJob)
+	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/data/jobs/expired-options", wrapper.CreateExpiredOptionsJob)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/data/jobs/{id}", wrapper.GetDataJob)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/data/jobs/{id}/cancel", wrapper.CancelDataJob)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/data/datasets", wrapper.ListDatasets)
+	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/data/datasets/expired-options", wrapper.ListExpiredOptionsDatasets)
 
 	return m
 }
@@ -2714,6 +2923,76 @@ func (response ListDatasets403ApplicationProblemPlusJSONResponse) VisitListDatas
 	return err
 }
 
+type ListExpiredOptionsDatasetsRequestObject struct {
+	Params ListExpiredOptionsDatasetsParams
+}
+
+type ListExpiredOptionsDatasetsResponseObject interface {
+	VisitListExpiredOptionsDatasetsResponse(w http.ResponseWriter) error
+}
+
+type ListExpiredOptionsDatasets200JSONResponse []ExpiredOptionsDataset
+
+func (response ListExpiredOptionsDatasets200JSONResponse) VisitListExpiredOptionsDatasetsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ListExpiredOptionsDatasets400ApplicationProblemPlusJSONResponse struct {
+	BadRequestApplicationProblemPlusJSONResponse
+}
+
+func (response ListExpiredOptionsDatasets400ApplicationProblemPlusJSONResponse) VisitListExpiredOptionsDatasetsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(400)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ListExpiredOptionsDatasets401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response ListExpiredOptionsDatasets401ApplicationProblemPlusJSONResponse) VisitListExpiredOptionsDatasetsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ListExpiredOptionsDatasets403ApplicationProblemPlusJSONResponse struct {
+	ForbiddenApplicationProblemPlusJSONResponse
+}
+
+func (response ListExpiredOptionsDatasets403ApplicationProblemPlusJSONResponse) VisitListExpiredOptionsDatasetsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(403)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type ListDataJobsRequestObject struct {
 	Params ListDataJobsParams
 }
@@ -2915,6 +3194,148 @@ func (response CreateDataJob423ApplicationProblemPlusJSONResponse) VisitCreateDa
 type CreateDataJob503ApplicationProblemPlusJSONResponse Problem
 
 func (response CreateDataJob503ApplicationProblemPlusJSONResponse) VisitCreateDataJobResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(503)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type CreateExpiredOptionsJobRequestObject struct {
+	Body *CreateExpiredOptionsJobJSONRequestBody
+}
+
+type CreateExpiredOptionsJobResponseObject interface {
+	VisitCreateExpiredOptionsJobResponse(w http.ResponseWriter) error
+}
+
+type CreateExpiredOptionsJob202JSONResponse DataJobStarted
+
+func (response CreateExpiredOptionsJob202JSONResponse) VisitCreateExpiredOptionsJobResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(202)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type CreateExpiredOptionsJob400ApplicationProblemPlusJSONResponse struct {
+	BadRequestApplicationProblemPlusJSONResponse
+}
+
+func (response CreateExpiredOptionsJob400ApplicationProblemPlusJSONResponse) VisitCreateExpiredOptionsJobResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(400)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type CreateExpiredOptionsJob401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response CreateExpiredOptionsJob401ApplicationProblemPlusJSONResponse) VisitCreateExpiredOptionsJobResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type CreateExpiredOptionsJob403ApplicationProblemPlusJSONResponse struct {
+	ForbiddenApplicationProblemPlusJSONResponse
+}
+
+func (response CreateExpiredOptionsJob403ApplicationProblemPlusJSONResponse) VisitCreateExpiredOptionsJobResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(403)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type CreateExpiredOptionsJob404ApplicationProblemPlusJSONResponse struct {
+	NotFoundApplicationProblemPlusJSONResponse
+}
+
+func (response CreateExpiredOptionsJob404ApplicationProblemPlusJSONResponse) VisitCreateExpiredOptionsJobResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(404)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type CreateExpiredOptionsJob409ApplicationProblemPlusJSONResponse Problem
+
+func (response CreateExpiredOptionsJob409ApplicationProblemPlusJSONResponse) VisitCreateExpiredOptionsJobResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(409)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type CreateExpiredOptionsJob422ApplicationProblemPlusJSONResponse Problem
+
+func (response CreateExpiredOptionsJob422ApplicationProblemPlusJSONResponse) VisitCreateExpiredOptionsJobResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(422)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type CreateExpiredOptionsJob423ApplicationProblemPlusJSONResponse Problem
+
+func (response CreateExpiredOptionsJob423ApplicationProblemPlusJSONResponse) VisitCreateExpiredOptionsJobResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(423)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type CreateExpiredOptionsJob503ApplicationProblemPlusJSONResponse Problem
+
+func (response CreateExpiredOptionsJob503ApplicationProblemPlusJSONResponse) VisitCreateExpiredOptionsJobResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
 	if err := json.NewEncoder(&buf).Encode(response); err != nil {
@@ -3490,12 +3911,18 @@ type StrictServerInterface interface {
 	// ListDatasets Bars in the data lake, one row per instrument, interval and source
 	// (GET /data/datasets)
 	ListDatasets(ctx context.Context, request ListDatasetsRequestObject) (ListDatasetsResponseObject, error)
+	// ListExpiredOptionsDatasets Expired index options in the data lake, one row per underlying, expiry, interval and source
+	// (GET /data/datasets/expired-options)
+	ListExpiredOptionsDatasets(ctx context.Context, request ListExpiredOptionsDatasetsRequestObject) (ListExpiredOptionsDatasetsResponseObject, error)
 	// ListDataJobs Download jobs on accounts the user can see, newest first
 	// (GET /data/jobs)
 	ListDataJobs(ctx context.Context, request ListDataJobsRequestObject) (ListDataJobsResponseObject, error)
 	// CreateDataJob Start a historical download (F-RS-1)
 	// (POST /data/jobs)
 	CreateDataJob(ctx context.Context, request CreateDataJobRequestObject) (CreateDataJobResponseObject, error)
+	// CreateExpiredOptionsJob Start a download of expired index options (F-RS-1)
+	// (POST /data/jobs/expired-options)
+	CreateExpiredOptionsJob(ctx context.Context, request CreateExpiredOptionsJobRequestObject) (CreateExpiredOptionsJobResponseObject, error)
 	// GetDataJob One download job with its progress
 	// (GET /data/jobs/{id})
 	GetDataJob(ctx context.Context, request GetDataJobRequestObject) (GetDataJobResponseObject, error)
@@ -3899,6 +4326,32 @@ func (sh *strictHandler) ListDatasets(w http.ResponseWriter, r *http.Request, pa
 	}
 }
 
+// ListExpiredOptionsDatasets operation middleware
+func (sh *strictHandler) ListExpiredOptionsDatasets(w http.ResponseWriter, r *http.Request, params ListExpiredOptionsDatasetsParams) {
+	var request ListExpiredOptionsDatasetsRequestObject
+
+	request.Params = params
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
+		return sh.ssi.ListExpiredOptionsDatasets(ctx, request.(ListExpiredOptionsDatasetsRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "ListExpiredOptionsDatasets")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(ListExpiredOptionsDatasetsResponseObject); ok {
+		if err := validResponse.VisitListExpiredOptionsDatasetsResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
 // ListDataJobs operation middleware
 func (sh *strictHandler) ListDataJobs(w http.ResponseWriter, r *http.Request, params ListDataJobsParams) {
 	var request ListDataJobsRequestObject
@@ -3949,6 +4402,37 @@ func (sh *strictHandler) CreateDataJob(w http.ResponseWriter, r *http.Request) {
 		sh.options.ResponseErrorHandlerFunc(w, r, err)
 	} else if validResponse, ok := response.(CreateDataJobResponseObject); ok {
 		if err := validResponse.VisitCreateDataJobResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// CreateExpiredOptionsJob operation middleware
+func (sh *strictHandler) CreateExpiredOptionsJob(w http.ResponseWriter, r *http.Request) {
+	var request CreateExpiredOptionsJobRequestObject
+
+	var body CreateExpiredOptionsJobJSONRequestBody
+	if err := runtime.BindJSONBody(r, &body); err != nil {
+		sh.options.RequestErrorHandlerFunc(w, r, fmt.Errorf("can't decode JSON body: %w", err))
+		return
+	}
+	request.Body = &body
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
+		return sh.ssi.CreateExpiredOptionsJob(ctx, request.(CreateExpiredOptionsJobRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "CreateExpiredOptionsJob")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(CreateExpiredOptionsJobResponseObject); ok {
+		if err := validResponse.VisitCreateExpiredOptionsJobResponse(w); err != nil {
 			sh.options.ResponseErrorHandlerFunc(w, r, err)
 		}
 	} else if response != nil {

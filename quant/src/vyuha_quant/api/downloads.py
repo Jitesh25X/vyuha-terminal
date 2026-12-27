@@ -30,7 +30,8 @@ from starlette.exceptions import HTTPException
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from ..config import Settings, is_loopback
-from ..data import download
+from ..data import download, expired
+from ..data.expired import ExpiredSpec
 from ..data.upstox_history import MAX_TOKEN, DownloadError, check_token
 
 log = logging.getLogger("vyuha.api.downloads")
@@ -74,11 +75,14 @@ def _token(token: SecretStr) -> SecretStr:
     return token
 
 
+Username = Annotated[str, Field(max_length=256, pattern=r"^[^\x00-\x1f\x7f]+$")]
+
+
 class PrepareRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     account_id: UUID
-    username: Annotated[str, Field(max_length=256, pattern=r"^[^\x00-\x1f\x7f]+$")]
+    username: Username
     instrument_ids: Annotated[
         list[Annotated[int, Field(strict=True, gt=0, lt=2**63)]],
         Field(min_length=1, max_length=500),
@@ -87,6 +91,11 @@ class PrepareRequest(BaseModel):
     interval: Literal["1minute", "day"]
     from_: date = Field(alias="from")
     to: date | None = None
+
+
+class ExpiredPrepareRequest(ExpiredSpec):
+    account_id: UUID
+    username: Username
 
 
 class StartRequest(BaseModel):
@@ -145,10 +154,15 @@ class JobRunner:
         finally:
             self._gate.release()
 
-    async def prepare(self, req: PrepareRequest) -> dict[str, Any]:
+    async def prepare(self, req: PrepareRequest | ExpiredPrepareRequest) -> dict[str, Any]:
         async with self._turn(PREPARE_LIMIT_S) as left:
             if (live := await self._live_job(left)) is not None:
                 raise _busy(live)
+            account = str(req.account_id)
+            if isinstance(req, ExpiredPrepareRequest):
+                return await expired.prepare(
+                    self._dsn, req, account=account, username=req.username, limit_s=left()
+                )
             spec = download.JobSpec.model_validate(
                 {"interval": req.interval, "from": req.from_, "to": req.to}
             )
@@ -156,7 +170,7 @@ class JobRunner:
                 self._dsn,
                 spec,
                 req.instrument_ids,
-                account=str(req.account_id),
+                account=account,
                 username=req.username,
                 limit_s=left(),
             )
@@ -342,6 +356,10 @@ def install(app: FastAPI, runner: JobRunner, settings: Settings) -> None:
 
     @app.post(PREFIX + "/jobs")
     async def prepare(req: PrepareRequest) -> Response:
+        return await _answer(runner.prepare(req), 200)
+
+    @app.post(PREFIX + "/expired-jobs")
+    async def prepare_expired(req: ExpiredPrepareRequest) -> Response:
         return await _answer(runner.prepare(req), 200)
 
     @app.post(PREFIX + "/jobs/{job_id}/start")

@@ -437,6 +437,56 @@ paths:
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
+  /data/jobs/expired-options:
+    post:
+      operationId: createExpiredOptionsJob
+      summary: Start a download of expired index options (F-RS-1)
+      description: |
+        Candles of the options of one index that have expired, from each expiry minus `days_before_expiry` to the
+        expiry. Who may start it, one download at a time, resuming, stale jobs and unknown fields are as for
+        `POST /data/jobs`. `expiry_to` is clamped to the last finished day; at most 200 days from `expiry_from`. The
+        size is known only once the job has listed the contracts, so `estimated_minutes` is null and `total` 0 here.
+        Needs Upstox Plus. A job that finds it missing (BROKER_PLAN_REQUIRED), no expiry in the range
+        (EXPIRIES_NOT_AVAILABLE; Upstox lists about six months), no contract in the strike range
+        (DOWNLOAD_SPEC_INVALID), an answer from Upstox that can't be used or lacks a stored expiry or contract
+        (BROKER_REJECTED), or stored bars that don't match (LAKE_MISMATCH) ends `failed` with the code in its
+        `error`: only the job can tell, so none of these is the answer here.
+      tags: [data]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ExpiredOptionsJobRequest" }
+      responses:
+        "202":
+          description: Started
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DataJobStarted" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: Another download is running (DOWNLOAD_ALREADY_RUNNING), or this one was cancelled or ended before it began (DOWNLOAD_JOB_FINISHED)
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "422":
+          description: DOWNLOAD_SPEC_INVALID (also when the underlying is not a current index with an Upstox key), DOWNLOAD_ACCOUNT_NOT_USABLE (disabled, or not an Upstox account) or STATIC_IP_NOT_ON_HOST
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "423":
+          description: The account has no live access token; do the daily broker login (BROKER_LOGIN_REQUIRED)
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "503":
+          description: The quant service is unreachable or gave an unexpected answer (QUANT_UNAVAILABLE)
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
   /data/jobs/{id}:
     get:
       operationId: getDataJob
@@ -497,6 +547,27 @@ paths:
               schema:
                 type: array
                 items: { $ref: "#/components/schemas/Dataset" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /data/datasets/expired-options:
+    get:
+      operationId: listExpiredOptionsDatasets
+      summary: Expired index options in the data lake, one row per underlying, expiry, interval and source
+      description: |
+        Metadata only, for any signed-in user. Never file paths or hashes. The list is cut at `limit` with nothing
+        to say so. These are never in `/data/datasets`, which lists instruments' own bars.
+      tags: [data]
+      parameters:
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 1000, default: 200 } }
+      responses:
+        "200":
+          description: Datasets, by the underlying's trading symbol, newest expiry first
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/ExpiredOptionsDataset" }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
@@ -799,36 +870,56 @@ components:
         interval: { type: string, enum: [1minute, day] }
         from: { type: string, format: date }
         to: { type: string, format: date, description: "Default and latest: the last finished day (IST)" }
-        include_expired: { type: boolean, default: false, description: "Expired contracts: true is refused with EXPIRED_NOT_SUPPORTED for now" }
+        include_expired: { type: boolean, default: false, description: "true is refused with EXPIRED_NOT_SUPPORTED: expired index options have their own route, /data/jobs/expired-options" }
+    ExpiredOptionsJobRequest:
+      type: object
+      required: [account_id, underlying_id, interval, expiry_from]
+      properties:
+        account_id: { type: string, format: uuid }
+        underlying_id: { type: integer, format: int64, minimum: 1, description: "The index's instrument id" }
+        interval: { type: string, enum: [1minute, day] }
+        expiry_from: { type: string, format: date, description: "2000-01-01 or later, otherwise 422 DOWNLOAD_SPEC_INVALID" }
+        expiry_to: { type: string, format: date, description: "Default and latest: the last finished day (IST)" }
+        days_before_expiry: { type: integer, minimum: 0, maximum: 90, description: "Calendar days of candles before each expiry. Default 7" }
+        strike_min: { type: string, pattern: '^[0-9]{1,14}(\.[0-9]{1,4})?$', description: "Rupees, above 0, inclusive. A decimal string, never a number" }
+        strike_max: { type: string, pattern: '^[0-9]{1,14}(\.[0-9]{1,4})?$', description: "Like strike_min" }
     DataJobStarted:
       type: object
       required: [job_id, status, total, done, estimated_minutes, from, to]
       properties:
         job_id: { type: string, format: uuid }
         status: { $ref: "#/components/schemas/DataJobStatus" }
-        total: { type: integer, description: "Chunks in the job, finished ones included" }
-        done: { type: integer, description: "Chunks finished by earlier runs of this job" }
-        estimated_minutes: { type: number, format: double }
-        from: { type: string, format: date }
-        to: { type: string, format: date }
+        total: { type: integer, description: "Chunks in the job, finished ones included. 0 for expired options: not known yet" }
+        done: { type: integer, description: "Chunks (expired options: contracts) finished by earlier runs of this job" }
+        estimated_minutes: { type: number, format: double, nullable: true, description: "null: not known yet" }
+        from: { type: string, format: date, description: "First date; for expired options the first expiry asked for" }
+        to: { type: string, format: date, description: "Last date after clamping; for expired options the last expiry" }
     DataJobStatus:
       type: string
       enum: [queued, running, done, failed, cancelled]
     DataJob:
       type: object
-      required: [id, account_id, requested_by, interval, from, to, instrument_count, status, done, total, new_bars, error, created_at, updated_at, can_cancel]
+      required: [id, account_id, requested_by, kind, underlying, interval, from, to, instrument_count, days_before_expiry, strike_min, strike_max, status, done, total, new_bars, earliest_expiry_listed, days_before_first_bar, days_without_bars, error, created_at, updated_at, can_cancel]
       properties:
         id: { type: string, format: uuid }
         account_id: { type: string, format: uuid }
         requested_by: { type: string, description: "Username of whoever started the latest run" }
+        kind: { type: string, enum: [bars, options_expired] }
+        underlying: { type: string, nullable: true, description: "options_expired: the index's trading symbol. null for bars, or if the index isn't in the instrument master" }
         interval: { type: string }
-        from: { type: string, format: date }
-        to: { type: string, format: date }
-        instrument_count: { type: integer }
+        from: { type: string, format: date, description: "First date; for options_expired the first expiry" }
+        to: { type: string, format: date, description: "Last date; for options_expired the last expiry" }
+        instrument_count: { type: integer, description: "1 for options_expired" }
+        days_before_expiry: { type: integer, nullable: true, description: "options_expired: calendar days of candles before each expiry. null for bars" }
+        strike_min: { type: string, nullable: true, description: "options_expired: rupees, inclusive, a decimal string as stored. null: no limit, or bars" }
+        strike_max: { type: string, nullable: true, description: "Like strike_min" }
         status: { $ref: "#/components/schemas/DataJobStatus" }
-        done: { type: integer, description: "Chunks finished" }
-        total: { type: integer, description: "Chunks in the job" }
+        done: { type: integer, description: "Chunks finished; options_expired: contracts, those recorded by earlier jobs included" }
+        total: { type: integer, description: "Chunks in the job; options_expired: every contract asked for. There it is 0 until this run has listed the contracts, also on a resume, when done may already be above 0. A job that ends before listing keeps 0" }
         new_bars: { type: integer, format: int64, description: "Bars added by the latest run only" }
+        earliest_expiry_listed: { type: string, format: date, nullable: true, description: "options_expired: the first expiry Upstox still lists, when the job asked for earlier ones too, which can't be fetched. Otherwise null" }
+        days_before_first_bar: { type: integer, nullable: true, description: "options_expired: trading days at the start of each expiry's window before any bar, summed over the expiries, which may mean not listed yet or a hole at the broker. null for bars, or not recorded" }
+        days_without_bars: { type: integer, nullable: true, description: "options_expired: trading days after an expiry's first bar on which no contract had a bar, or with candles only outside the session; all of them if the expiry has no bar. May be above 0 on a done job. null for bars, or not recorded" }
         error: { type: string, nullable: true, description: "CODE: text, or null" }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
@@ -846,6 +937,19 @@ components:
         to: { type: string, format: date-time, description: "Last bar, stamped like from" }
         row_count: { type: integer, format: int64 }
         files: { type: integer, format: int64 }
+    ExpiredOptionsDataset:
+      type: object
+      required: [underlying_id, underlying, expiry, interval, source, contracts, from, to, row_count]
+      properties:
+        underlying_id: { type: integer, format: int64, description: "The instrument id the expiry is stored under. After a re-listing it may no longer be the index's current one" }
+        underlying: { type: string, description: "The index's trading symbol" }
+        expiry: { type: string, format: date }
+        interval: { type: string }
+        source: { type: string, enum: [zerodha, upstox, sim] }
+        contracts: { type: integer, format: int64, description: "Contracts recorded as downloaded, strikes that never traded included" }
+        from: { type: string, format: date-time, description: "First bar, stamped as in Dataset" }
+        to: { type: string, format: date-time, description: "Last bar" }
+        row_count: { type: integer, format: int64 }
     Problem:
       type: object
       description: RFC 9457 problem details.

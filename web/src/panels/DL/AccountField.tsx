@@ -1,6 +1,7 @@
+import { useState } from "react";
 import { BROKER_NAME, startBrokerLogin, useBrokerAccounts } from "../../lib/api/brokers";
 import type { BrokerAccount } from "../../lib/api/types";
-import { accountUse, NOT_ENTITLED } from "../../lib/downloads";
+import { accountUse, nextAccount, NOT_ENTITLED } from "../../lib/downloads";
 import { pushToast } from "../../stores/toasts";
 import { BUTTON, Field, INPUT, LoadError } from "./ui";
 
@@ -34,6 +35,19 @@ export function useAccounts() {
     unusable: all.flatMap(({ account, use }) => (use.ok ? [] : [{ account, ...use }])),
   };
 }
+
+/** One builder's account. The first usable one is only a starting value: later the user chooses, never the panel. */
+export function useAccountChoice() {
+  const accounts = useAccounts();
+  const [shown, setShown] = useState<string | null>(null);
+  const next = accounts.q.data ? nextAccount(shown, accounts.usable.map((a) => a.id)) : shown;
+  if (next !== shown) setShown(next);
+  const account = accounts.usable.find((a) => a.id === next);
+  const accountProblem = account ? undefined : accounts.usable.length > 0 ? "Choose an account" : "No account to download through";
+  return { accounts, account, accountProblem, choose: setShown };
+}
+
+export type AccountChoice = ReturnType<typeof useAccountChoice>;
 
 interface Props {
   accounts: ReturnType<typeof useAccounts>;

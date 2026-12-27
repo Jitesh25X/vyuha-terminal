@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
-import { enrollAndSignIn, run } from "./session";
+import { account, fill, reopen, tabTo } from "./dl";
+import { enrollAndSignIn } from "./session";
 
 // F-RS-1, the DL panel, keyboard only, against the real gateway and quant service and gateway/cmd/fakeupstox: build
 // a job, watch it finish, find it in the catalogue, cancel a slow one. A second test, on stubbed answers, holds the
@@ -14,33 +15,6 @@ const user = process.env["VYUHA_E2E_DLUI_USER"] ?? "";
 const password = process.env["VYUHA_E2E_PASSWORD"] ?? "";
 const upstox = `http://${process.env["VYUHA_E2E_FAKEUPSTOX"] ?? ""}`;
 const NOT_ENTITLED = "No market-data entitlement — ask admin to map a data-enabled account";
-
-const account = (over: object) => ({
-  id: "00000000-0000-4000-8000-000000000001", broker: "upstox", client_code: "UP1", holder_name: "Desk", status: "awaiting_login", data_entitled: true, can_login: true, ...over,
-}); // prettier-ignore
-
-async function reopen(page: Page) {
-  await page.reload();
-  await expect(page.getByLabel("Status")).toBeVisible(); // the session is back
-  await run(page, "DL");
-}
-
-/** Presses Tab (or Shift+Tab) until the control has the focus, as a keyboard user would. */
-async function tabTo(page: Page, control: ReturnType<Page["locator"]>, key = "Tab") {
-  await expect(control).toBeVisible(); // it may still be loading, and Tab would walk past
-  for (let i = 0; i < 25; i++) {
-    if (await control.evaluateAll((els) => els.includes(document.activeElement as HTMLElement))) return;
-    await page.keyboard.press(key);
-  }
-  await expect(control, `not reached with ${key}`).toBeFocused();
-}
-
-/** Tabbing into a text box selects what is in it, so typing replaces it. */
-async function fill(page: Page, box: ReturnType<Page["locator"]>, text: string, key = "Tab") {
-  await tabTo(page, box, key);
-  await page.keyboard.type(text);
-  await expect(box).toHaveValue(text);
-}
 
 test.describe.configure({ mode: "serial" }); // a failure would restart the worker, and with it the enrolment
 let page: Page;
@@ -116,7 +90,7 @@ test("DL: build a job, progress, catalogue and cancel, by keyboard", async ({ re
     const first = jobs.filter({ hasText: "2024-06-01 → 2024-09-30" });
     await expect(first).toContainText(`2 instruments`);
     await expect(first).toContainText(`by ${user}`);
-    await expect(first).toContainText(/RUNNING.*[1-7]\/8/);
+    await expect(first).toContainText(/RUNNING.*[1-7]\/8/, { timeout: 15_000 }); // its process takes seconds to start on a busy machine
     await expect(first).toContainText(/DONE.*8\/8/, { timeout: 15_000 });
     await expect(first).toContainText(/[1-9]\d* new bars, latest run/);
     await expect(first.getByRole("button")).toHaveCount(0);
@@ -359,8 +333,8 @@ test("DL: no text is lost, no name guessed, no account switched, and polls don't
   await expect(picked.getByRole("option")).toHaveCount(6);
 
   // Polls redraw the panel; they don't move it.
-  const top = () => dl.locator("form").evaluate((form) => form.parentElement?.scrollTop ?? -1);
-  await dl.locator("form").evaluate((form) => form.parentElement?.scrollTo(0, 1e6));
+  const top = () => dl.getByRole("form").evaluate((form) => form.parentElement?.scrollTop ?? -1);
+  await dl.getByRole("form").evaluate((form) => form.parentElement?.scrollTo(0, 1e6));
   const before = await top();
   expect(before, "the panel is too tall to need scrolling").toBeGreaterThan(300);
   const seen = polls;

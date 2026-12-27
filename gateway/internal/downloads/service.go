@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/big"
 	"net/netip"
 	"strings"
 	"sync"
@@ -35,6 +36,10 @@ const (
 	// MaxInstruments bounds one job.
 	MaxInstruments = 500
 
+	// defaultDaysBeforeExpiry is what a request without the field gets. Quant is always sent a value, so its own
+	// default never applies, and the audit log has what was asked for.
+	defaultDaysBeforeExpiry = 7
+
 	entity       = "download_job"
 	tokenPurpose = "historical_download"
 )
@@ -49,6 +54,10 @@ const (
 	CodeExpiredNotSupported = "EXPIRED_NOT_SUPPORTED"
 	CodeLoginRequired       = "BROKER_LOGIN_REQUIRED"
 	CodeQuantUnavailable    = "QUANT_UNAVAILABLE"
+
+	// KindBars and KindExpiredOptions are the kinds of job. A row without one is from before kinds: bars.
+	KindBars           = "bars"
+	KindExpiredOptions = "options_expired"
 
 	codeInternal  = "INTERNAL"  // only ever in a job's error
 	codeForbidden = "FORBIDDEN" // likewise
@@ -72,6 +81,7 @@ func (e *Refusal) Error() string { return "downloads: refused: " + e.Code }
 type Quant interface {
 	CheckDownloadTarget() error
 	PrepareDownload(ctx context.Context, req *quantc.DownloadRequest) (*quantc.DownloadPlan, error)
+	PrepareExpired(ctx context.Context, req *quantc.ExpiredRequest) (*quantc.DownloadPlan, error)
 	StartDownload(ctx context.Context, jobID string, token []byte) error
 }
 
@@ -100,6 +110,22 @@ type Request struct {
 	From           time.Time  // a date
 	To             *time.Time // a date; nil: the last finished day
 	IncludeExpired bool
+	Expired        *ExpiredOptions // instead of InstrumentIDs; From and To are then the range of expiries
+}
+
+// ExpiredOptions asks for one index's expired options. Strikes are rupees as decimal strings; nil means unset.
+type ExpiredOptions struct {
+	UnderlyingID         int64
+	DaysBeforeExpiry     *int // nil: defaultDaysBeforeExpiry
+	StrikeMin, StrikeMax *string
+}
+
+// days is the window that is sent to quant and audited.
+func (x *ExpiredOptions) days() int {
+	if x.DaysBeforeExpiry == nil {
+		return defaultDaysBeforeExpiry
+	}
+	return *x.DaysBeforeExpiry
 }
 
 // Started is an accepted job.
@@ -112,12 +138,19 @@ type Started struct {
 type Job struct {
 	ID, AccountID        string
 	RequestedBy          string // username
+	Kind                 string
+	Underlying           *string // expired options: the index's trading symbol, if the master has it
 	Interval             string
-	From, To             time.Time // dates
+	From, To             time.Time // dates; expired options: of expiries
 	InstrumentCount      int
+	DaysBeforeExpiry     *int // expired options only, like the strikes (decimal strings, as stored)
+	StrikeMin, StrikeMax *string
 	Status               string
 	Done, Total          int
 	NewBars              int64
+	EarliestExpiryListed *time.Time // expired options: set when the job asked for expiries the broker no longer lists
+	DaysBeforeFirstBar   *int       // expired options only, like the next
+	DaysWithoutBars      *int
 	Error                *string
 	CreatedAt, UpdatedAt time.Time
 	CanCancel            bool
@@ -129,6 +162,16 @@ type Dataset struct {
 	TradingSymbol, Exchange, Interval, Source string
 	From, To                                  time.Time
 	RowCount, Files                           int64
+}
+
+// ExpiredDataset is one file of expired options in the catalogue.
+type ExpiredDataset struct {
+	UnderlyingID                 int64
+	Underlying, Interval, Source string
+	Expiry                       time.Time // a date
+	Contracts                    int64
+	From, To                     time.Time
+	RowCount                     int64
 }
 
 type user struct {
@@ -209,9 +252,13 @@ func (s *Service) checkStart(ctx context.Context, userID string, req Request) (u
 
 	switch {
 	case req.IncludeExpired:
-		return user{}, &Refusal{Code: CodeExpiredNotSupported, Detail: "expired contracts can't be downloaded yet"}
+		return user{}, &Refusal{Code: CodeExpiredNotSupported, Detail: "expired index options have their own route: POST /data/jobs/expired-options"}
+	case req.To != nil && req.To.Before(req.From) && req.Expired != nil:
+		return user{}, &Refusal{Code: CodeSpecInvalid, Detail: "expiry_to is before expiry_from"}
 	case req.To != nil && req.To.Before(req.From):
 		return user{}, &Refusal{Code: CodeSpecInvalid, Detail: "to is before from"}
+	case req.Expired != nil && !inOrder(req.Expired.StrikeMin, req.Expired.StrikeMax):
+		return user{}, &Refusal{Code: CodeSpecInvalid, Detail: "strike_min is above strike_max"}
 	case acct.Status == store.AccountStatusDisabled:
 		return user{}, &Refusal{Code: CodeAccountNotUsable, Detail: "the account is disabled"}
 	case acct.Broker != store.BrokerKindUpstox:
@@ -222,16 +269,60 @@ func (s *Service) checkStart(ctx context.Context, userID string, req Request) (u
 	return u, nil
 }
 
-func (s *Service) start(ctx context.Context, u user, ip netip.Addr, req Request) (*Started, error) {
-	dr := &quantc.DownloadRequest{
-		AccountID: req.AccountID, Username: u.username, InstrumentIDs: req.InstrumentIDs, Interval: req.Interval,
-		From: req.From.Format(time.DateOnly),
+// inOrder compares two decimal strings exactly. Unset is in order; unreadable isn't.
+func inOrder(low, high *string) bool {
+	if low == nil || high == nil {
+		return true
 	}
+	a, ok1 := new(big.Rat).SetString(*low)
+	b, ok2 := new(big.Rat).SetString(*high)
+	return ok1 && ok2 && a.Cmp(b) <= 0
+}
+
+// prepare has quant check and record the job. It carries no token.
+func (s *Service) prepare(ctx context.Context, u user, req Request) (*quantc.DownloadPlan, error) {
+	from := req.From.Format(time.DateOnly)
+	var to *string
 	if req.To != nil {
-		to := req.To.Format(time.DateOnly)
-		dr.To = &to
+		text := req.To.Format(time.DateOnly)
+		to = &text
 	}
-	plan, err := s.quant.PrepareDownload(ctx, dr)
+	if x := req.Expired; x != nil {
+		return s.quant.PrepareExpired(ctx, &quantc.ExpiredRequest{
+			AccountID: req.AccountID, Username: u.username, UnderlyingID: x.UnderlyingID, Interval: req.Interval,
+			ExpiryFrom: from, ExpiryTo: to, DaysBeforeExpiry: x.days(), StrikeMin: x.StrikeMin, StrikeMax: x.StrikeMax,
+		})
+	}
+	return s.quant.PrepareDownload(ctx, &quantc.DownloadRequest{
+		AccountID: req.AccountID, Username: u.username, InstrumentIDs: req.InstrumentIDs, Interval: req.Interval, From: from, To: to,
+	})
+}
+
+// auditPayload is what the audit log keeps of a request, with the dates quant settled on.
+func (req Request) auditPayload(plan *quantc.DownloadPlan) map[string]any {
+	from, to := plan.From.Format(time.DateOnly), plan.To.Format(time.DateOnly)
+	x := req.Expired
+	if x == nil {
+		return map[string]any{
+			"account_id": req.AccountID, "interval": req.Interval, "from": from, "to": to,
+			"instruments": len(req.InstrumentIDs), "chunks": plan.Chunks,
+		}
+	}
+	p := map[string]any{
+		"account_id": req.AccountID, "kind": KindExpiredOptions, "underlying_id": x.UnderlyingID, "interval": req.Interval,
+		"expiry_from": from, "expiry_to": to, "days_before_expiry": x.days(),
+	}
+	if x.StrikeMin != nil {
+		p["strike_min"] = *x.StrikeMin
+	}
+	if x.StrikeMax != nil {
+		p["strike_max"] = *x.StrikeMax
+	}
+	return p
+}
+
+func (s *Service) start(ctx context.Context, u user, ip netip.Addr, req Request) (*Started, error) {
+	plan, err := s.prepare(ctx, u, req)
 	var refused *quantc.RefusedError
 	switch {
 	case errors.As(err, &refused):
@@ -262,10 +353,7 @@ func (s *Service) handOver(ctx context.Context, u user, ip netip.Addr, req Reque
 	defer cancel()
 	if _, err := audit.Record(dctx, s.q, audit.Event{
 		ActorID: u.id.String(), ActorKind: audit.ActorUser, Action: "data.download.request", Entity: entity, EntityID: plan.JobID, IP: ip,
-		Payload: map[string]any{
-			"account_id": req.AccountID, "interval": req.Interval, "from": plan.From.Format(time.DateOnly), "to": plan.To.Format(time.DateOnly),
-			"instruments": len(req.InstrumentIDs), "chunks": plan.Chunks,
-		},
+		Payload: req.auditPayload(plan),
 	}); err != nil {
 		return fmt.Errorf("downloads: %w", err)
 	}
@@ -497,34 +585,94 @@ func (s *Service) Datasets(ctx context.Context, userID string, instrumentID *int
 	return out, nil
 }
 
+// ExpiredDatasets lists the lake's expired options, like Datasets.
+func (s *Service) ExpiredDatasets(ctx context.Context, userID string, limit int32) ([]ExpiredDataset, error) {
+	ctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+	if _, err := s.user(ctx, userID); err != nil {
+		return nil, err
+	}
+	rows, err := s.q.ListExpiredDatasets(ctx, limit)
+	if err != nil {
+		return nil, fmt.Errorf("downloads: expired datasets: %w", err)
+	}
+	out := make([]ExpiredDataset, 0, len(rows))
+	for _, r := range rows {
+		expiry, err := time.Parse(time.DateOnly, r.Expiry)
+		if err != nil { // one bad row must not hide the rest
+			s.logger.ErrorContext(ctx, "skipped a dataset without a readable expiry", "dataset", r.ID.String())
+			continue
+		}
+		out = append(out, ExpiredDataset{
+			UnderlyingID: r.UnderlyingID, Underlying: r.Underlying, Expiry: expiry, Interval: r.Interval, Source: string(r.Source),
+			Contracts: r.Contracts, From: r.FromTs.Time.UTC(), To: r.ToTs.Time.UTC(), RowCount: r.RowCount,
+		})
+	}
+	return out, nil
+}
+
 func (u user) mayCancel(r store.GetDownloadJobRow) bool {
 	return rbac.CanCancelDownload(u.role, &rbac.Mapping{CanView: r.CanView}, r.RequestedBy == u.id)
 }
 
-// job reads what quant stores (quant/src/vyuha_quant/data/download.py). Its error names the job and never quotes the row.
+// job reads what quant stores (quant/src/vyuha_quant/data/download.py and expired.py). Its error names the job and never quotes the row.
 func (u user) job(r store.GetDownloadJobRow) (Job, error) {
 	var spec struct {
+		Kind        string  `json:"kind"`
+		ExpiryFrom  string  `json:"expiry_from"`
+		ExpiryTo    string  `json:"expiry_to"`
+		Days        *int    `json:"days_before_expiry"`
+		StrikeMin   *string `json:"strike_min"`
+		StrikeMax   *string `json:"strike_max"`
 		Interval    string  `json:"interval"`
 		From        string  `json:"from"`
 		To          string  `json:"to"`
 		Instruments []int64 `json:"instruments"`
 	}
 	var progress struct {
-		Done    int   `json:"done"`
-		Total   int   `json:"total"`
-		NewBars int64 `json:"new_bars"`
+		Done                 int     `json:"done"`
+		Total                int     `json:"total"`
+		NewBars              int64   `json:"new_bars"`
+		EarliestExpiryListed *string `json:"earliest_expiry_listed"`
+		DaysBeforeFirstBar   *int    `json:"days_before_first_bar"`
+		DaysWithoutBars      *int    `json:"days_without_bars"`
 	}
-	err1, err2 := json.Unmarshal(r.Spec, &spec), json.Unmarshal(r.Progress, &progress)
-	from, err3 := time.Parse(time.DateOnly, spec.From)
-	to, err4 := time.Parse(time.DateOnly, spec.To)
-	if err1 != nil || err2 != nil || err3 != nil || err4 != nil {
-		return Job{}, fmt.Errorf("downloads: job %s has an unreadable row", r.ID.String())
+	unreadable := fmt.Errorf("downloads: job %s has an unreadable row", r.ID.String())
+	if json.Unmarshal(r.Spec, &spec) != nil || json.Unmarshal(r.Progress, &progress) != nil {
+		return Job{}, unreadable
+	}
+	kind, first, last, count := KindBars, spec.From, spec.To, len(spec.Instruments)
+	switch spec.Kind {
+	case "", KindBars:
+	case KindExpiredOptions:
+		kind, first, last, count = KindExpiredOptions, spec.ExpiryFrom, spec.ExpiryTo, 1
+	default:
+		return Job{}, unreadable
+	}
+	from, err1 := time.Parse(time.DateOnly, first)
+	to, err2 := time.Parse(time.DateOnly, last)
+	if err1 != nil || err2 != nil {
+		return Job{}, unreadable
 	}
 	j := Job{
-		ID: r.ID.String(), AccountID: r.AccountID.String(), RequestedBy: r.Username, Interval: spec.Interval, From: from, To: to,
-		InstrumentCount: len(spec.Instruments), Status: string(r.Status), Done: progress.Done, Total: progress.Total, NewBars: progress.NewBars,
+		ID: r.ID.String(), AccountID: r.AccountID.String(), RequestedBy: r.Username, Kind: kind, Interval: spec.Interval, From: from, To: to,
+		InstrumentCount: count, Status: string(r.Status), Done: progress.Done, Total: progress.Total, NewBars: progress.NewBars,
 		CreatedAt: r.CreatedAt.Time.UTC(), UpdatedAt: r.UpdatedAt.Time.UTC(),
 		CanCancel: u.mayCancel(r) && (r.Status == store.JobStatusQueued || r.Status == store.JobStatusRunning),
+	}
+	if r.Underlying.Valid {
+		j.Underlying = &r.Underlying.String
+	}
+	if kind == KindExpiredOptions {
+		j.DaysBeforeExpiry, j.StrikeMin, j.StrikeMax = spec.Days, spec.StrikeMin, spec.StrikeMax
+		j.DaysBeforeFirstBar, j.DaysWithoutBars = progress.DaysBeforeFirstBar, progress.DaysWithoutBars
+	}
+	if kind == KindExpiredOptions && progress.EarliestExpiryListed != nil {
+		day, err := time.Parse(time.DateOnly, *progress.EarliestExpiryListed)
+		if err != nil {
+			return Job{}, unreadable
+		}
+		j.EarliestExpiryListed = &day
 	}
 	if r.Error.Valid {
 		text := r.Error.String

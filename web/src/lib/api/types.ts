@@ -156,7 +156,7 @@ export interface BrokerAccount {
   can_login: boolean;
 }
 
-// ── data downloads (openapi.yaml: DataJobRequest, DataJobStarted, DataJob, Dataset) ──
+// ── data downloads (openapi.yaml: DataJobRequest, ExpiredOptionsJobRequest, DataJobStarted, DataJob, Dataset, ExpiredOptionsDataset) ──
 export type DataInterval = "1minute" | "day";
 
 export interface DataJobRequest {
@@ -170,16 +170,33 @@ export interface DataJobRequest {
   to?: string;
 }
 
+export interface ExpiredOptionsJobRequest {
+  account_id: string;
+  /** the index's instrument id */
+  underlying_id: number;
+  interval: DataInterval;
+  /** YYYY-MM-DD, at most 200 days before `expiry_to` */
+  expiry_from: string;
+  /** YYYY-MM-DD; default and latest: the last finished day (IST) */
+  expiry_to?: string;
+  /** calendar days of candles before each expiry, 0 to 90; default 7 */
+  days_before_expiry?: number;
+  /** rupees, inclusive, as a decimal string ("22000.5"): the gateway refuses a number */
+  strike_min?: string;
+  strike_max?: string;
+}
+
 export type DataJobStatus = "queued" | "running" | "done" | "failed" | "cancelled";
 
 export interface DataJobStarted {
   job_id: string;
   status: DataJobStatus;
-  /** chunks (one broker request each), finished ones included */
+  /** chunks (one broker request each), finished ones included; 0 for expired options: not known yet */
   total: number;
-  /** chunks finished by earlier runs of this job */
+  /** chunks (expired options: contracts) finished by earlier runs of this job */
   done: number;
-  estimated_minutes: number;
+  /** null: not known yet */
+  estimated_minutes: number | null;
   from: string;
   to: string;
 }
@@ -189,15 +206,31 @@ export interface DataJob {
   account_id: string;
   /** username of whoever started the latest run */
   requested_by: string;
+  kind: "bars" | "options_expired";
+  /** options_expired: the index's trading symbol, or null if the master doesn't have it. null for bars */
+  underlying: string | null;
   interval: string;
+  /** options_expired: the first and last expiry */
   from: string;
   to: string;
   instrument_count: number;
+  /** options_expired: calendar days of candles before each expiry. null for bars */
+  days_before_expiry: number | null;
+  /** options_expired: rupees, inclusive, as decimal strings; null: no limit, or bars */
+  strike_min: string | null;
+  strike_max: string | null;
   status: DataJobStatus;
+  /** chunks; options_expired: contracts, and `total` is 0 until they are listed */
   done: number;
   total: number;
   /** bars added by the latest run only */
   new_bars: number;
+  /** options_expired: the first expiry Upstox still lists, if the job asked for earlier ones too */
+  earliest_expiry_listed: string | null;
+  /** options_expired: trading days before an expiry's first bar, summed over the expiries. null: not recorded */
+  days_before_first_bar: number | null;
+  /** options_expired: later trading days on which no contract had a bar, summed likewise; a done job may have some */
+  days_without_bars: number | null;
   /** "CODE: text" */
   error: string | null;
   created_at: string;
@@ -216,4 +249,20 @@ export interface Dataset {
   to: string;
   row_count: number;
   files: number;
+}
+
+/** One underlying, expiry, interval and source. */
+export interface ExpiredOptionsDataset {
+  underlying_id: number;
+  underlying: string;
+  /** YYYY-MM-DD */
+  expiry: string;
+  interval: string;
+  source: BrokerAccount["broker"];
+  /** recorded as downloaded, untraded strikes included; lower than what is stored, or 0, while the expiry is incomplete */
+  contracts: number;
+  /** first and last bar, stamped as in Dataset */
+  from: string;
+  to: string;
+  row_count: number;
 }
