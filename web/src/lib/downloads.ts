@@ -11,7 +11,7 @@ export const tooManyInstruments = (n: number): boolean => n > MAX_INSTRUMENTS;
 export const DATASETS_LIMIT = 1000;
 
 /** Whether the catalogue may hold more than these rows. */
-export const datasetsMayBeCut = (rows: readonly Dataset[]): boolean => rows.length >= DATASETS_LIMIT;
+export const datasetsMayBeCut = (rows: readonly unknown[]): boolean => rows.length >= DATASETS_LIMIT;
 
 export const NOT_ENTITLED = "No market-data entitlement — ask admin to map a data-enabled account";
 
@@ -91,14 +91,34 @@ export function datasetSpan(d: Pick<Dataset, "interval" | "from" | "to">): { fro
 }
 
 // ── texts ────────────────────────────────────────────────────────────────────
-export function minutesText(m: number): string {
+/** null: the gateway doesn't know yet. */
+export function minutesText(m: number | null): string {
+  if (m === null) return "time not known yet";
   if (m < 1) return "under a minute";
   const all = Math.round(m);
   if (all < 60) return `about ${all} min`;
   return `about ${Math.floor(all / 60)} h${all % 60 ? ` ${all % 60} min` : ""}`;
 }
 
-/** The gateway's estimate for an accepted job. `askedTo` is the date asked for, which may have been moved back. */
+/** How far a job is. No `pct` while the size isn't known: a job of expired options first has to list its contracts. */
+export function jobProgress(j: Pick<DataJob, "kind" | "status" | "done" | "total">): { text: string; pct?: number } {
+  const expired = j.kind === "options_expired";
+  if (j.total > 0) return { text: `${formatQty(j.done)}/${formatQty(j.total)}${expired ? " contracts" : ""}`, pct: Math.min(100, (j.done / j.total) * 100) };
+  if (!expired) return { text: "nothing to fetch", pct: j.status === "done" ? 100 : 0 };
+  switch (j.status) {
+    case "queued":
+      return { text: "waiting" };
+    case "running":
+      return { text: "listing contracts" };
+    case "done":
+      return { text: "nothing new to fetch" };
+    default: // resumed: `done` is from before, and `total` is 0 again until the contracts are listed
+      if (j.done > 0) return { text: `stopped before the contracts were listed; ${formatQty(j.done)} ${j.done === 1 ? "was" : "were"} done before` };
+      return { text: "stopped before fetching any contract" };
+  }
+}
+
+/** The gateway's estimate for an accepted job of bars. `askedTo` is the date asked for, which may have been moved back. */
 export function startedText(s: DataJobStarted, askedTo: string): string {
   const left = s.total - s.done;
   const range = `${s.from} to ${s.to}${askedTo && askedTo !== s.to ? " (the last finished day)" : ""}`;
@@ -131,7 +151,7 @@ export function downloadErrorText(err: unknown, action: "start" | "cancel" | "lo
     case "DOWNLOAD_ACCOUNT_NOT_USABLE":
       return withDetail("This account can't be used for downloads", err.detail);
     case "EXPIRED_NOT_SUPPORTED":
-      return "Expired contracts can't be downloaded yet.";
+      return "Expired contracts aren't part of this form: choose Expired index options above.";
     case "STATIC_IP_NOT_ON_HOST":
       return "The account's static IP is not configured on the server, so nothing was sent to the broker — ask admin.";
     case "BROKER_LOGIN_REQUIRED":
@@ -154,4 +174,9 @@ export function nameInstruments(text: string, names: ReadonlyMap<number, string>
   const at = text.indexOf("Upstox key:");
   if (at < 0) return text;
   return text.slice(0, at) + text.slice(at).replace(/\d+/g, (id) => names.get(Number(id)) ?? `#${id}`);
+}
+
+/** The same for the one index of an expired-options job. */
+export function nameIndex(text: string, id: number | undefined, label: string): string {
+  return id === undefined ? text : text.replace(`: ${id} is not a current index`, `: ${label} is not a current index`);
 }

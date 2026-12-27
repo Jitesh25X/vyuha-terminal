@@ -6,6 +6,10 @@ import { downloadErrorText } from "../../lib/downloads";
 export const INPUT = "bg-bg border border-line px-1 h-[20px] leading-none text-fg placeholder:text-muted aria-invalid:border-down";
 export const BUTTON = "inline-flex items-center border border-line px-2 h-[18px] leading-none whitespace-nowrap hover:text-amber aria-disabled:text-muted aria-disabled:cursor-default";
 
+/** Table header cells. */
+export const LEFT = "text-left font-normal pr-4";
+export const RIGHT = "text-right font-normal pr-4";
+
 export function Field({ label, children }: { label: string; children: ReactNode }) {
   return (
     <label className="flex flex-col gap-0.5 min-w-0">

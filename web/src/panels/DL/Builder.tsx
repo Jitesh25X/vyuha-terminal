@@ -2,13 +2,13 @@ import { useRef, useState, type FormEvent } from "react";
 import { flushSync } from "react-dom";
 import { instrumentLabel } from "../../components/MarketPanel";
 import { useStartDownload } from "../../lib/api/downloads";
-import { ApiError } from "../../lib/api/client";
 import type { DataInterval, DataJobRequest } from "../../lib/api/types";
-import { dateProblem, downloadErrorText, isIsoDate, MAX_INSTRUMENTS, nameInstruments, nextAccount, startedText, tooManyInstruments } from "../../lib/downloads";
+import { dateProblem, downloadErrorText, isIsoDate, MAX_INSTRUMENTS, nameInstruments, startedText, tooManyInstruments } from "../../lib/downloads";
 import { formatIstDate } from "../../lib/format/time";
-import { AccountField, LoginButton, useAccounts } from "./AccountField";
+import { AccountField, useAccountChoice } from "./AccountField";
 import { Problems } from "./Problems";
 import { Selected } from "./Selected";
+import { StartArea } from "./StartArea";
 import { SymbolSearch } from "./SymbolSearch";
 import { BUTTON, Field, INPUT } from "./ui";
 import { useSelection } from "./useSelection";
@@ -17,11 +17,10 @@ const DEFAULT_DAYS = 30;
 const today = () => formatIstDate(new Date());
 
 /** The job builder. Tab order: account, search, paste, selected, interval, from, to, start. */
-export function Builder() {
-  const accounts = useAccounts();
+export function Builder({ hidden }: { hidden: boolean }) {
+  const { accounts, account, accountProblem, choose } = useAccountChoice();
   const selection = useSelection();
   const { selected, problems, progress, note, refusal } = selection;
-  const [shown, setShown] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [pasted, setPasted] = useState("");
   const [interval, setBars] = useState<DataInterval>("day");
@@ -33,9 +32,6 @@ export function Builder() {
   const start = useStartDownload();
   const searchBox = useRef<HTMLInputElement>(null);
   const settle = useRef<HTMLDivElement>(null);
-  const next = accounts.q.data ? nextAccount(shown, accounts.usable.map((a) => a.id)) : shown;
-  if (next !== shown) setShown(next);
-  const account = accounts.usable.find((a) => a.id === next);
 
   const addPasted = () => {
     if (pasted.trim() && selection.addList(pasted)) setPasted("");
@@ -50,7 +46,7 @@ export function Builder() {
 
   const problemsNow = (): string[] => {
     const out: string[] = [];
-    if (!account) out.push(accounts.usable.length > 0 ? "Choose an account" : "No account to download through");
+    if (accountProblem) out.push(accountProblem);
     if (progress) out.push("Symbols are still being looked up");
     else if (search.trim() || pasted.trim()) out.push("Some symbols are typed but not added: press Enter in the search box, or Add list");
     if (problems.length > 0) out.push(`${problems.length} symbol${problems.length === 1 ? " is" : "s are"} not settled: choose one or leave ${problems.length === 1 ? "it" : "them"} out`);
@@ -75,12 +71,10 @@ export function Builder() {
   };
 
   const blocked = tried ? problemsNow() : []; // follows every change until a start goes through
-  const refusedAccount = accounts.q.data?.find((a) => a.id === start.variables?.account_id);
-  const needsLogin = start.error instanceof ApiError && start.error.code === "BROKER_LOGIN_REQUIRED";
   return (
-    <form aria-label="New download" noValidate onSubmit={submit} className="p-2 space-y-2 min-w-0 @3xl:overflow-auto">
+    <form aria-label="New download" hidden={hidden} noValidate onSubmit={submit} className="p-2 space-y-2 min-w-0 @3xl:overflow-auto @3xl:col-start-1">
       <h3 className="text-amber">New download</h3>
-      <AccountField accounts={accounts} value={account?.id ?? ""} onChange={setShown} />
+      <AccountField accounts={accounts} value={account?.id ?? ""} onChange={choose} />
       <SymbolSearch
         label="Search symbols"
         placeholder="RELIANCE or NSE:RELIANCE, Enter adds"
@@ -145,27 +139,13 @@ export function Builder() {
         </Field>
       </div>
       <p className="text-muted">Dates are IST days, both included. Empty To: the last finished day.</p>
-      <button type="submit" className={`${BUTTON} border-amber text-amber`} aria-disabled={start.isPending}>
-        {start.isPending ? "Starting…" : "Start download"}
-      </button>
-      {blocked.length > 0 && (
-        <ul role="alert" className="text-warn">
-          {blocked.map((b) => (
-            <li key={b}>{b}</li>
-          ))}
-        </ul>
-      )}
-      {start.error && (
-        <div role="alert" className="text-down break-words">
-          {nameInstruments(downloadErrorText(start.error, "start"), submitted)}{" "}
-          {needsLogin && refusedAccount?.can_login && <LoginButton account={refusedAccount} />}
-        </div>
-      )}
-      {start.data && (
-        <p role="status" aria-label="Started" className="text-up">
-          {startedText(start.data, start.variables.to ?? "")}
-        </p>
-      )}
+      <StartArea
+        start={start}
+        accounts={accounts}
+        blocked={blocked}
+        refused={start.error ? nameInstruments(downloadErrorText(start.error, "start"), submitted) : ""}
+        started={start.data ? startedText(start.data, start.variables.to ?? "") : ""}
+      />
     </form>
   );
 }

@@ -3,7 +3,8 @@ import { useState } from "react";
 import { useBrokerAccounts } from "../../lib/api/brokers";
 import { JOBS_LIMIT, useCancelDownload } from "../../lib/api/downloads";
 import type { DataJob, DataJobStatus } from "../../lib/api/types";
-import { downloadErrorText, isStaleJob, jobError } from "../../lib/downloads";
+import { downloadErrorText, isStaleJob, jobError, jobProgress } from "../../lib/downloads";
+import { expiredScope, expiredTitle, missingData } from "../../lib/expiredOptions";
 import { formatQty } from "../../lib/format/num";
 import { formatIstMinute } from "../../lib/format/time";
 import { accountLabel } from "./AccountField";
@@ -18,8 +19,8 @@ const COLOR: Record<DataJobStatus, string> = {
 };
 
 function Progress({ job }: { job: DataJob }) {
-  const pct = job.total > 0 ? Math.min(100, (job.done / job.total) * 100) : job.status === "done" ? 100 : 0;
-  const text = job.total > 0 ? `${formatQty(job.done)}/${formatQty(job.total)}` : "nothing to fetch";
+  const { text, pct } = jobProgress(job);
+  if (pct === undefined) return <span>{text}</span>;
   return (
     <span className="flex items-center gap-2">
       <span role="progressbar" aria-label="Progress" aria-valuenow={Math.round(pct)} aria-valuemin={0} aria-valuemax={100} aria-valuetext={text} className="w-24 h-2 bg-grid">
@@ -36,10 +37,15 @@ function JobRow({ job, stale, account }: { job: DataJob; stale: boolean; account
   const [focused, setFocused] = useState(false);
   const off = !job.can_cancel || cancel.isPending;
   const error = job.error === null ? undefined : jobError(job.error);
+  const expired = job.kind === "options_expired";
+  const missing = missingData(job);
+  const gaps = job.status === "done" && missing.length > 0; // a green DONE would say that all is there
+  const what = expired ? `${expiredTitle(job)}, ${job.interval}, expiries` : job.interval;
   return (
-    <li aria-label={`Job ${job.status}, ${job.interval} ${job.from} to ${job.to}`} className="border-b border-grid px-2 py-1 tabular-nums">
+    <li aria-label={`Job ${job.status}${gaps ? " with gaps" : ""}, ${what} ${job.from} to ${job.to}`} className="border-b border-grid px-2 py-1 tabular-nums">
       <div className="flex flex-wrap items-center gap-x-3 min-h-[20px]">
-        <span className={`w-20 font-semibold ${COLOR[job.status]}`}>{job.status.toUpperCase()}</span>
+        <span className={`w-20 font-semibold ${gaps ? "text-warn" : COLOR[job.status]}`}>{job.status.toUpperCase()}</span>
+        {gaps && <span className="border border-warn text-warn px-1">WITH GAPS</span>}
         {stale && <StaleTag />}
         <Progress job={job} />
         <span title="Bars added by the latest run only; earlier runs of a resumed job are not counted">
@@ -50,7 +56,7 @@ function JobRow({ job, stale, account }: { job: DataJob; stale: boolean; account
             type="button"
             className={`${BUTTON} ml-auto`}
             aria-disabled={off}
-            aria-label={`Cancel ${job.interval} download ${job.from} to ${job.to}`}
+            aria-label={`Cancel ${expired ? what : `${job.interval} download`} ${job.from} to ${job.to}`}
             onFocus={() => setFocused(true)}
             onBlur={() => setFocused(false)}
             onClick={() => {
@@ -62,17 +68,28 @@ function JobRow({ job, stale, account }: { job: DataJob; stale: boolean; account
         )}
       </div>
       <div className="flex flex-wrap gap-x-3 text-muted">
+        {expired && <span className="text-amber">{expiredTitle(job)}</span>}
         <span className="text-fg">
-          {job.interval} {job.from} → {job.to}
+          {job.interval} {expired && "expiries "}
+          {job.from} → {job.to}
         </span>
-        <span>
-          {formatQty(job.instrument_count)} instrument{job.instrument_count === 1 ? "" : "s"}
-        </span>
+        {expired ? (
+          <span>{expiredScope(job)}</span>
+        ) : (
+          <span>
+            {formatQty(job.instrument_count)} instrument{job.instrument_count === 1 ? "" : "s"}
+          </span>
+        )}
         <span>{account}</span>
         <span>by {job.requested_by}</span>
         <span title={`Last change ${formatIstMinute(new Date(job.updated_at))} IST`}>created {formatIstMinute(new Date(job.created_at))} IST</span>
       </div>
       {stale && <p className="text-warn">Its start was interrupted, so it won&apos;t run. Cancel it, or the next download clears it.</p>}
+      {missing.map((text) => (
+        <p key={text} className="text-warn break-words">
+          {text}
+        </p>
+      ))}
       {error && (
         <p className="text-down break-words">
           {error.text} {error.code && <span className="text-muted">({error.code})</span>}

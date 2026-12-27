@@ -65,7 +65,7 @@ args      := key=value ...                           e.g.  CH interval=5m  OC ex
 | `CAL` | Events calendar | optional | Results, dividends, policy dates, expiries, holidays |
 | `AI` | Copilot | optional | Chat with tool traces; brief viewer; `@agent` mentions |
 | `DESK` | Desk agents | no | Agent roster (status, runs, cost), activity feed of notes/alerts, feedback |
-| `DL` | Data downloads | no | Job builder + progress |
+| `DL` | Data downloads | no | Job builders (instruments; expired index options) + progress + what is stored. See §3.1 |
 | `STRAT` | Strategies | no | List, editor (Monaco), versions, lifecycle actions |
 | `BT` | Backtests | optional strategy | Run config, sweep/walk-forward, report (equity, DD, trades, costs) |
 | `ALRT` | Alerts | no | Rules + inbox |
@@ -76,6 +76,14 @@ args      := key=value ...                           e.g.  CH interval=5m  OC ex
 | `HELP` | Help | optional | Function docs & keyboard map |
 
 Monaco editor in `STRAT` uses `@monaco-editor/react`, with Python language support and SDK type stubs for completions.
+
+### 3.1 `DL`: data downloads
+- A choice at the top of the builder, "Instruments" or "Expired index options" (arrow keys). Each form keeps its own values, account included, while the other is shown. The panel never changes a chosen account by itself.
+- **Expired index options:** account, index (the search offers indices only), interval, days before expiry (0–90), expiries from/to (at most 200 days apart), strikes from/to (decimal strings, never floats). The form says that Upstox keeps about six months of expiries, and that the size is known only once the job has listed the contracts.
+- **Progress with `total` 0** (expired options) has no bar and no percentage: "waiting" while queued, "listing contracts" while running, "nothing new to fetch" when done, and when failed or cancelled "stopped before fetching any contract", or "stopped before the contracts were listed; 900 were done before" for a resumed job.
+- **What was asked for** is on the job: "strikes 22000 to 25000, 7 days before expiry", or "all strikes". Strikes are shown as stored, never through a float (22000.50 is stored as 22000.5).
+- **Missing data is shown on the job:** trading days without data, trading days before the first price (both counted per expiry), and the first expiry Upstox still lists when earlier ones were asked for. A failed or cancelled job that never got past listing shows the counts it kept, marked "in an earlier run". A `done` job with any of these is yellow and tagged `WITH GAPS`, never plain green.
+- **Stored expired options** are a table of their own, by index and expiry. No strikes: the API doesn't give them. 0 contracts reads "0, incomplete".
 
 ## 4. Keyboard map (global)
 | Keys | Action |

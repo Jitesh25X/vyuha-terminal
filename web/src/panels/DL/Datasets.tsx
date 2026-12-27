@@ -5,10 +5,7 @@ import type { DataInterval, Dataset, Instrument } from "../../lib/api/types";
 import { DATASETS_LIMIT, datasetSpan, datasetsMayBeCut } from "../../lib/downloads";
 import { formatQty } from "../../lib/format/num";
 import { SymbolSearch } from "./SymbolSearch";
-import { BUTTON, Field, INPUT, LoadError, SkeletonRows, StaleTag } from "./ui";
-
-const LEFT = "text-left font-normal pr-4";
-const RIGHT = "text-right font-normal pr-4";
+import { BUTTON, Field, INPUT, LEFT, LoadError, RIGHT, SkeletonRows, StaleTag } from "./ui";
 
 const Table = memo(function Table({ rows }: { rows: Dataset[] }) {
   return (

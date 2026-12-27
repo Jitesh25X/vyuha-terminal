@@ -17,11 +17,12 @@ interface Props {
   onName?: (text: string) => void;
   /** A pasted list. The box doesn't keep it. */
   onList?: (text: string) => void;
+  indicesOnly?: boolean;
   inputRef?: Ref<HTMLInputElement>;
 }
 
 /** Instrument search box: type, up/down to choose, Enter to pick, Esc to close. */
-export function SymbolSearch({ label, placeholder, value, onChange, onPick, onName, onList, inputRef }: Props) {
+export function SymbolSearch({ label, placeholder, value, onChange, onPick, onName, onList, indicesOnly = false, inputRef }: Props) {
   const listId = useId();
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
@@ -31,7 +32,7 @@ export function SymbolSearch({ label, placeholder, value, onChange, onPick, onNa
     const t = setTimeout(() => setQuery(text), DEBOUNCE_MS);
     return () => clearTimeout(t);
   }, [text]);
-  const search = useInstrumentSearch(query);
+  const search = useInstrumentSearch(query, indicesOnly);
   const settled = query === text; // never offer matches for text that has since changed
   const hits = (settled && search.data) || [];
   const shown = open && text !== "";
@@ -118,7 +119,7 @@ export function SymbolSearch({ label, placeholder, value, onChange, onPick, onNa
           </ul>
           {hits.length === 0 && (
             <p role="status" className={`px-2 ${search.isError ? "text-down" : "text-muted"}`}>
-              {settled && search.isError ? "Search failed" : settled && search.data ? `Nothing starts with ${text.toUpperCase()}` : "searching…"}
+              {settled && search.isError ? "Search failed" : settled && search.data ? `${indicesOnly ? "No index" : "Nothing"} starts with ${text.toUpperCase()}` : "searching…"}
             </p>
           )}
         </div>

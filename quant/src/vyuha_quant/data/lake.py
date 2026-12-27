@@ -17,6 +17,8 @@ from pathlib import Path
 
 import polars as pl
 
+from .upstox_history import DownloadError
+
 log = logging.getLogger("vyuha.lake")
 
 IST_NAME = "Asia/Kolkata"
@@ -30,6 +32,13 @@ SCHEMA: dict[str, pl.DataType | type[pl.DataType]] = {
     "close": pl.Int64,
     "volume": pl.Int64,
     "oi": pl.Int64,
+}
+
+EXPIRED_SCHEMA: dict[str, pl.DataType | type[pl.DataType]] = {
+    "contract_id": pl.Int64,  # expired_contract.id
+    "strike": pl.Int64,  # price units, like the prices
+    "option_type": pl.String,  # CE | PE
+    **SCHEMA,
 }
 
 
@@ -80,30 +89,118 @@ def write_bars(
         rel = _dir(source, interval, instrument_id) / f"year={y}" / "part-0.parquet"
         path = root / rel
         existing = pl.read_parquet(path) if path.exists() else empty_bars()
-        fresh = part.unique("ts", keep="first").join(existing.select("ts"), on="ts", how="anti")
-        merged = existing
-        if not fresh.is_empty():
-            merged = pl.concat([existing, fresh.select(list(SCHEMA))]).sort("ts")
-            _make_dirs(path.parent)
-            for stale in path.parent.glob(".part-0.*.tmp"):  # left by a killed run
-                stale.unlink()
-            tmp = path.parent / f".part-0.{os.getpid()}.tmp"
-            merged.write_parquet(tmp, compression="zstd", statistics=True)
-            _replace(tmp, path)
-        else:  # a killed or failed run may have left this file's rename unflushed
-            _flush(path)
-            _flush(path.parent)
-        out.append(
-            PartitionWrite(
-                path=rel.as_posix(),
-                new_rows=fresh.height,
-                row_count=merged.height,
-                sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
-                from_ts=merged["ts"][0],
-                to_ts=merged["ts"][-1],
-            )
-        )
+        out.append(_merge(root, rel, existing, part, ["ts"]))
     return out
+
+
+def _merge(
+    root: Path, rel: Path, existing: pl.DataFrame, part: pl.DataFrame, key: list[str]
+) -> PartitionWrite:
+    """Adds to one file, which holds `existing`, the rows of `part` whose key it doesn't have yet, and keeps it
+    sorted by key."""
+    path = root / rel
+    fresh = part.unique(key, keep="first").join(existing.select(key), on=key, how="anti")
+    merged = existing
+    if not fresh.is_empty():
+        merged = pl.concat([existing, fresh.select(existing.columns)]).sort(key)
+        _make_dirs(path.parent)
+        for stale in path.parent.glob(".part-0.*.tmp"):  # left by a killed run
+            stale.unlink()
+        tmp = path.parent / f".part-0.{os.getpid()}.tmp"
+        merged.write_parquet(tmp, compression="zstd", statistics=True)
+        _replace(tmp, path)
+    else:  # a killed or failed run may have left this file's rename unflushed
+        _flush(path)
+        _flush(path.parent)
+    return PartitionWrite(
+        path=rel.as_posix(),
+        new_rows=fresh.height,
+        row_count=merged.height,
+        sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+        from_ts=merged.select(pl.col("ts").min()).item(),
+        to_ts=merged.select(pl.col("ts").max()).item(),
+    )
+
+
+class LakeMismatch(DownloadError):
+    """The lake and the database disagree about what a file holds, as after restoring only one of them."""
+
+    code = "LAKE_MISMATCH"
+
+
+def expired_path(source: str, underlying: str, expiry: date, interval: str) -> Path:
+    """One file per expiry and interval, relative to the lake root. `underlying` becomes a directory name: the
+    caller has checked it."""
+    return (
+        Path("options_expired")
+        / f"source={source}"
+        / f"underlying={underlying}"
+        / f"expiry={expiry}"
+        / f"interval={interval}"
+        / "part-0.parquet"
+    )
+
+
+def write_expired(root: Path, rel: Path, bars: pl.DataFrame, expected_rows: int) -> PartitionWrite | None:
+    """Merges the bars of any number of contracts into their expiry's file, with the guarantees of
+    `write_bars`. A (contract, timestamp) already stored keeps its stored row. Without new bars it still reports
+    the file, if there is one: a killed run may have left it out of the catalogue. Refuses a file with fewer than
+    `expected_rows`: a new one in its place would hold only these bars, with all before them recorded."""
+    existing = _read_expired(root, rel, list(EXPIRED_SCHEMA))
+    _refuse_lost_rows(rel, existing.height, expected_rows)
+    if bars.is_empty() and existing.is_empty():
+        return None
+    return _merge(root, rel, existing, bars, ["contract_id", "ts"])
+
+
+def check_expired(root: Path, rel: Path, expected_rows: int) -> None:
+    """Refuses a file with fewer rows than the run last saw in it."""
+    _refuse_lost_rows(rel, _read_expired(root, rel, ["contract_id"]).height, expected_rows)
+
+
+def _refuse_lost_rows(rel: Path, rows: int, expected: int) -> None:
+    if rows < expected:
+        log.error("%s: %d of %d rows, lost during this run", rel, rows, expected)
+        raise LakeMismatch(
+            f"stored bars of {rel.parts[-3]} went missing during the download: restore the data lake"
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class StoredExpiry:
+    """What an expiry's file holds. No file is the same as an empty one."""
+
+    row_count: int
+    contracts: set[tuple[int, int, str]]  # every distinct (contract_id, strike, option_type)
+    days: dict[int, set[date]]  # by contract id: the IST dates with a bar
+
+
+def _read_expired(root: Path, rel: Path, columns: list[str]) -> pl.DataFrame:
+    path = root / rel
+    if not path.exists():
+        return pl.DataFrame(schema={c: EXPIRED_SCHEMA[c] for c in columns})
+    try:
+        return pl.read_parquet(path, columns=columns)
+    except (pl.exceptions.PolarsError, pl.exceptions.PanicException, OSError) as e:  # a panic is no Exception
+        log.error("%s can't be read: %s", rel, type(e).__name__)  # users see the error, but never a path
+        raise LakeMismatch(
+            f"the stored bars of {rel.parts[-3]} can't be read: restore the data lake"
+        ) from None
+
+
+def stored_expired(root: Path, rel: Path) -> StoredExpiry:
+    what = ["contract_id", "strike", "option_type"]
+    bars = _read_expired(root, rel, ["ts", *what])
+    days: dict[int, set[date]] = {}
+    day = pl.col("ts").dt.convert_time_zone(IST_NAME).dt.date()
+    for cid, d in bars.select("contract_id", day).unique().iter_rows():
+        days.setdefault(cid, set()).add(d)
+    return StoredExpiry(bars.height, set(bars.select(what).unique().iter_rows()), days)
+
+
+def ist_days(bars: pl.DataFrame) -> set[date]:
+    """The IST dates that have at least one bar."""
+    return set(bars["ts"].dt.convert_time_zone(IST_NAME).dt.date().unique().to_list())
 
 
 _FULLFSYNC_UNSUPPORTED = (errno.ENOTSUP, errno.EINVAL, errno.ENOTTY)

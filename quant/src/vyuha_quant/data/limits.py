@@ -8,6 +8,15 @@ from datetime import date
 UPSTOX_HISTORY_DOC = "https://upstox.com/developer/api-documentation/v3/get-historical-candle-data/"
 UPSTOX_RATE_DOC = "https://upstox.com/developer/api-documentation/rate-limiting/"
 VERIFIED = date(2026, 11, 2)
+# Expired contracts, read 2026-12-26 (…/expired-instruments/ is the overview). They need the Upstox Plus plan. The
+# expiries go up to six months back. No page states a longest range per request or names the rate group.
+UPSTOX_EXPIRED_DOCS = (
+    "https://upstox.com/developer/api-documentation/expired-instruments/",
+    "https://upstox.com/developer/api-documentation/get-expiries/",
+    "https://upstox.com/developer/api-documentation/get-expired-option-contracts/",
+    "https://upstox.com/developer/api-documentation/get-expired-historical-candle-data/",
+)
+UPSTOX_EXPIRED_VERIFIED = date(2026, 12, 26)
 
 HEADROOM = 0.8  # documented limits minus 20 % (STRATEGY_SDK_AND_BACKTEST §1)
 
@@ -36,8 +45,14 @@ UPSTOX_INTERVALS: dict[str, IntervalLimit] = {
     "day": IntervalLimit("days", 1, max_months=120, earliest=date(2000, 1, 1)),
 }
 
-# "Standard APIs (… historical candles …)": limits apply per API, per user.
+# "Standard APIs (… historical candles …)": limits apply per API, per user. The expired-instruments
+# endpoints aren't named there: assumed to be in this group and to share it, so one limiter paces them all.
 UPSTOX_RATE = RateLimit(per_second=50, per_minute=500, per_30_minutes=2000)
+
+
+# Expired candles: calendar months one request may cover. Our choice, since Upstox states no limit: a job's window is at
+# most 91 days, so a `day` request always covers all of it.
+UPSTOX_EXPIRED_MAX_MONTHS = {"1minute": 1, "day": 12}
 
 
 def pace_seconds(rate: RateLimit, headroom: float = HEADROOM) -> float:

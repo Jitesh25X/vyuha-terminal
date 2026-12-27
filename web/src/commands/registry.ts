@@ -41,7 +41,7 @@ export const FUNCTIONS: readonly FunctionDef[] = [
     "DL",
     "Data downloads",
     "none",
-    "Download historical bars (1minute, day) through an Upstox account, watch or cancel jobs, see what is stored. Search or paste symbols (NSE:RELIANCE or RELIANCE; Ctrl+Enter adds a list), Delete removes the highlighted one. One download runs at a time; a re-run fetches only what is missing",
+    "Download historical bars (1minute, day) through an Upstox account, watch or cancel jobs, see what is stored. Search or paste symbols (NSE:RELIANCE or RELIANCE; Ctrl+Enter adds a list), Delete removes the highlighted one. One download runs at a time; a re-run fetches only what is missing. Expired index options have their own form: choose it at the top with the arrow keys",
     () => import("../panels/DL"),
   ),
   fn("STRAT", "Strategies", "none", "List, editor, versions, lifecycle actions"),

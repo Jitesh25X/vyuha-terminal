@@ -46,9 +46,12 @@ func (q *Queries) FailQueuedDownloadJob(ctx context.Context, arg FailQueuedDownl
 
 const getDownloadJob = `-- name: GetDownloadJob :one
 SELECT j.id, j.account_id, j.requested_by, u.username, j.spec, j.status, j.progress, j.error, j.created_at, j.updated_at,
-       COALESCE(m.can_view, false)::boolean AS can_view
+       COALESCE(m.can_view, false)::boolean AS can_view, i.tradingsymbol AS underlying
 FROM download_job j
 JOIN app_user u ON u.id = j.requested_by
+LEFT JOIN instrument i ON i.id =
+  CASE WHEN j.spec->>'kind' = 'options_expired' AND j.spec->>'underlying_id' ~ '^[0-9]{1,18}$'
+       THEN (j.spec->>'underlying_id')::bigint END
 LEFT JOIN account_user_map m ON m.account_id = j.account_id AND m.user_id = $1
 WHERE j.id = $2
 `
@@ -70,6 +73,7 @@ type GetDownloadJobRow struct {
 	CreatedAt   pgtype.Timestamptz
 	UpdatedAt   pgtype.Timestamptz
 	CanView     bool
+	Underlying  pgtype.Text
 }
 
 // With this user's can_view on the job's account; the caller decides (rbac.CanViewDownload).
@@ -88,6 +92,7 @@ func (q *Queries) GetDownloadJob(ctx context.Context, arg GetDownloadJobParams) 
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.CanView,
+		&i.Underlying,
 	)
 	return i, err
 }
@@ -168,9 +173,12 @@ func (q *Queries) ListDatasets(ctx context.Context, arg ListDatasetsParams) ([]L
 
 const listDownloadJobs = `-- name: ListDownloadJobs :many
 SELECT j.id, j.account_id, j.requested_by, u.username, j.spec, j.status, j.progress, j.error, j.created_at, j.updated_at,
-       COALESCE(m.can_view, false)::boolean AS can_view
+       COALESCE(m.can_view, false)::boolean AS can_view, i.tradingsymbol AS underlying
 FROM download_job j
 JOIN app_user u ON u.id = j.requested_by
+LEFT JOIN instrument i ON i.id =
+  CASE WHEN j.spec->>'kind' = 'options_expired' AND j.spec->>'underlying_id' ~ '^[0-9]{1,18}$'
+       THEN (j.spec->>'underlying_id')::bigint END
 LEFT JOIN account_user_map m ON m.account_id = j.account_id AND m.user_id = $1
 WHERE $2::boolean OR m.can_view
 ORDER BY j.created_at DESC, j.id DESC
@@ -195,9 +203,11 @@ type ListDownloadJobsRow struct {
 	CreatedAt   pgtype.Timestamptz
 	UpdatedAt   pgtype.Timestamptz
 	CanView     bool
+	Underlying  pgtype.Text
 }
 
 // Newest first. A user sees jobs on accounts mapped to them with can_view; @see_all is rbac.SeesAllAccounts.
+// The CASE keeps a malformed spec from failing the cast, and with it the whole list.
 func (q *Queries) ListDownloadJobs(ctx context.Context, arg ListDownloadJobsParams) ([]ListDownloadJobsRow, error) {
 	rows, err := q.db.Query(ctx, listDownloadJobs, arg.UserID, arg.SeeAll, arg.Lim)
 	if err != nil {
@@ -219,6 +229,73 @@ func (q *Queries) ListDownloadJobs(ctx context.Context, arg ListDownloadJobsPara
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.CanView,
+			&i.Underlying,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listExpiredDatasets = `-- name: ListExpiredDatasets :many
+SELECT d.id, d.instrument_id::bigint AS underlying_id, i.tradingsymbol AS underlying, e.expiry, d.interval::text AS interval,
+       d.source, COALESCE(n.contracts, 0)::bigint AS contracts, d.from_ts, d.to_ts, d.row_count
+FROM dataset d
+JOIN instrument i ON i.id = d.instrument_id
+CROSS JOIN LATERAL (SELECT COALESCE(substring(d.path from 'expiry=(\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01]))'), '')::text AS expiry) e
+LEFT JOIN (
+  SELECT c.source, c.underlying_id, to_char(c.expiry, 'YYYY-MM-DD') AS expiry, v.interval, count(DISTINCT v.contract_id) AS contracts
+  FROM expired_coverage v
+  JOIN expired_contract c ON c.id = v.contract_id
+  GROUP BY c.source, c.underlying_id, c.expiry, v.interval
+) n ON n.source = d.source AND n.underlying_id = d.instrument_id AND n.expiry = e.expiry AND n.interval = d.interval
+WHERE d.kind = 'options_expired' AND d.interval IS NOT NULL AND e.expiry <> ''
+ORDER BY i.tradingsymbol, e.expiry DESC, d.interval, d.source, d.instrument_id
+LIMIT $1
+`
+
+type ListExpiredDatasetsRow struct {
+	ID           pgtype.UUID
+	UnderlyingID int64
+	Underlying   string
+	Expiry       string
+	Interval     string
+	Source       BrokerKind
+	Contracts    int64
+	FromTs       pgtype.Timestamptz
+	ToTs         pgtype.Timestamptz
+	RowCount     int64
+}
+
+// The catalogue of expired options: one row per file, which is one underlying, expiry, interval and source. The expiry
+// is only in the path. It stays text here: a cast would fail the whole list on one bad row. A path without a month and
+// day is left out; a day its month doesn't have (02-31) is left out by the caller, so it still counts towards the limit.
+// Never the paths or hashes.
+// A re-listed index has several ids, so the id sorts last: its expiries stay in one order.
+func (q *Queries) ListExpiredDatasets(ctx context.Context, lim int32) ([]ListExpiredDatasetsRow, error) {
+	rows, err := q.db.Query(ctx, listExpiredDatasets, lim)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListExpiredDatasetsRow
+	for rows.Next() {
+		var i ListExpiredDatasetsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.UnderlyingID,
+			&i.Underlying,
+			&i.Expiry,
+			&i.Interval,
+			&i.Source,
+			&i.Contracts,
+			&i.FromTs,
+			&i.ToTs,
+			&i.RowCount,
 		); err != nil {
 			return nil, err
 		}

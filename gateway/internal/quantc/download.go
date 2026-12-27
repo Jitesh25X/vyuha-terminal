@@ -54,7 +54,7 @@ var (
 // RefusedError is quant refusing a download with a code this client knows.
 type RefusedError struct {
 	Code   string
-	Detail string // quant's explanation, from PrepareDownload only: that call never carries the token
+	Detail string // quant's explanation, from the prepare calls only: they never carry the token
 	JobID  string // with CodeAlreadyRunning: the job quant's own child holds, or "" if quant named none
 }
 
@@ -73,13 +73,27 @@ type DownloadRequest struct {
 	To            *string `json:"to"`
 }
 
+// ExpiredRequest is the body of POST /internal/download/expired-jobs. DaysBeforeExpiry is
+// always sent, 0 included; of the rest, what isn't set isn't sent.
+type ExpiredRequest struct {
+	AccountID        string  `json:"account_id"`
+	Username         string  `json:"username"`
+	UnderlyingID     int64   `json:"underlying_id"`
+	Interval         string  `json:"interval"`            // 1minute | day
+	ExpiryFrom       string  `json:"expiry_from"`         // YYYY-MM-DD
+	ExpiryTo         *string `json:"expiry_to,omitempty"` // likewise
+	DaysBeforeExpiry int     `json:"days_before_expiry"`
+	StrikeMin        *string `json:"strike_min,omitempty"` // decimal strings: a strike is never a float
+	StrikeMax        *string `json:"strike_max,omitempty"`
+}
+
 // DownloadPlan is a prepared job: its row is `queued` and waits for StartDownload.
 type DownloadPlan struct {
 	JobID            string
 	Chunks           int // left to fetch
 	Total            int
 	Done             int
-	EstimatedMinutes float64
+	EstimatedMinutes *float64  // nil: not known yet
 	From, To         time.Time // dates; To is clamped to the last finished day
 }
 
@@ -138,24 +152,34 @@ func newDownloadClient() *http.Client {
 
 // PrepareDownload has quant validate a job and record it as queued. It carries no token.
 func (c *Client) PrepareDownload(ctx context.Context, req *DownloadRequest) (*DownloadPlan, error) {
+	return c.prepare(ctx, "/internal/download/jobs", req)
+}
+
+// PrepareExpired is PrepareDownload for expired index options. Their number is unknown until the job runs, so the
+// plan's Chunks and Total are 0 and EstimatedMinutes is nil.
+func (c *Client) PrepareExpired(ctx context.Context, req *ExpiredRequest) (*DownloadPlan, error) {
+	return c.prepare(ctx, "/internal/download/expired-jobs", req)
+}
+
+func (c *Client) prepare(ctx context.Context, path string, req any) (*DownloadPlan, error) {
 	body, err := json.Marshal(req)
 	if err != nil {
 		return nil, fmt.Errorf("quantc: encode: %w", err)
 	}
 	ctx, cancel := context.WithTimeout(ctx, PrepareTimeout)
 	defer cancel()
-	raw, err := c.postDownload(ctx, "/internal/download/jobs", bytes.NewReader(body), len(body), http.StatusOK, prepareRefusals)
+	raw, err := c.postDownload(ctx, path, bytes.NewReader(body), len(body), http.StatusOK, prepareRefusals)
 	if err != nil {
 		return nil, err
 	}
 	var out struct {
-		JobID            string  `json:"job_id"`
-		Chunks           *int    `json:"chunks"`
-		Total            *int    `json:"total"`
-		Done             *int    `json:"done"`
-		EstimatedMinutes float64 `json:"estimated_minutes"`
-		From             string  `json:"from"`
-		To               string  `json:"to"`
+		JobID            string   `json:"job_id"`
+		Chunks           *int     `json:"chunks"`
+		Total            *int     `json:"total"`
+		Done             *int     `json:"done"`
+		EstimatedMinutes *float64 `json:"estimated_minutes"`
+		From             string   `json:"from"`
+		To               string   `json:"to"`
 	}
 	if json.Unmarshal(raw, &out) != nil || out.Chunks == nil || out.Total == nil || out.Done == nil {
 		return nil, errors.New("quantc: download prepare: unexpected response")

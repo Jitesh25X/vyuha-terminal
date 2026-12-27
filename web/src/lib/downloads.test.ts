@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { ApiError } from "./api/client";
-import type { BrokerAccount, DataJob, DataJobStarted, Dataset } from "./api/types";
+import type { BrokerAccount, DataJob, DataJobStarted } from "./api/types";
 import {
-  accountUse, DATASETS_LIMIT, dateProblem, datasetSpan, datasetsMayBeCut, downloadErrorText, endedKey, isIsoDate, isStaleJob, jobError, jobsPollMs, minutesText, nameInstruments, nextAccount, NOT_ENTITLED, startedText, tooManyInstruments,
+  accountUse, DATASETS_LIMIT, dateProblem, datasetSpan, datasetsMayBeCut, downloadErrorText, endedKey, isIsoDate, isStaleJob, jobError, jobProgress, jobsPollMs, minutesText, nameIndex, nameInstruments, nextAccount, NOT_ENTITLED, startedText, tooManyInstruments,
 } from "./downloads"; // prettier-ignore
 
 const NOW = Date.parse("2026-12-26T06:00:00Z");
@@ -50,7 +50,7 @@ it("one job takes exactly 500 instruments, and no more", () => {
 });
 
 it("a full page of datasets may be cut, a shorter one isn't", () => {
-  const rows = (n: number) => Array.from({ length: n }, () => ({}) as Dataset);
+  const rows = (n: number) => Array.from({ length: n }, () => ({}));
   expect(datasetsMayBeCut(rows(DATASETS_LIMIT))).toBe(true);
   expect(datasetsMayBeCut(rows(DATASETS_LIMIT - 1))).toBe(false);
   expect(datasetsMayBeCut([])).toBe(false);
@@ -113,6 +113,30 @@ describe("texts", () => {
     expect(minutesText(m)).toBe(want);
   }); // prettier-ignore
 
+  it("never makes a number of an unknown estimate", () => {
+    expect(minutesText(null)).toBe("time not known yet");
+  });
+  it.each<[DataJob["kind"], DataJob["status"], number, number, string, number | undefined]>([
+    ["bars", "running", 3, 8, "3/8", 37.5],
+    ["bars", "done", 0, 0, "nothing to fetch", 100],
+    ["bars", "running", 0, 0, "nothing to fetch", 0],
+    ["options_expired", "queued", 0, 0, "waiting", undefined],
+    ["options_expired", "running", 0, 0, "listing contracts", undefined],
+    ["options_expired", "running", 25, 0, "listing contracts", undefined], // resumed: 25 from before, the size not known again
+    ["options_expired", "running", 25, 1200, "25/1,200 contracts", 25 / 12],
+    ["options_expired", "done", 0, 0, "nothing new to fetch", undefined],
+    ["options_expired", "failed", 0, 0, "stopped before fetching any contract", undefined],
+    ["options_expired", "cancelled", 0, 0, "stopped before fetching any contract", undefined],
+    ["options_expired", "failed", 900, 0, "stopped before the contracts were listed; 900 were done before", undefined],
+    ["options_expired", "cancelled", 1, 0, "stopped before the contracts were listed; 1 was done before", undefined],
+    ["options_expired", "cancelled", 900, 1200, "900/1,200 contracts", 75],
+  ])("%s job, %s, %i of %i: %s", (kind, status, done, total, text, pct) => {
+    const got = jobProgress({ kind, status, done, total });
+    expect(got.text).toBe(text);
+    if (pct === undefined) expect(got).not.toHaveProperty("pct");
+    else expect(got.pct).toBeCloseTo(pct);
+  });
+
   it("gives the estimate of what is left", () => {
     const s: DataJobStarted = { job_id: "j", status: "queued", total: 24, done: 4, estimated_minutes: 2.3, from: "2024-01-01", to: "2026-12-25" };
     expect(startedText(s, "")).toBe("Started: 2024-01-01 to 2026-12-25, 20 requests to the broker (4 of 24 were done before), about 2 min.");
@@ -153,5 +177,11 @@ describe("texts", () => {
     const names = new Map([[1001, "RELIANCE NSE"]]);
     expect(nameInstruments("Not current in the master with an Upstox key: 1001, 7", names)).toBe("Not current in the master with an Upstox key: RELIANCE NSE, #7");
     expect(nameInstruments("Upstox has 1minute data only from 2022-01-01", names)).toBe("Upstox has 1minute data only from 2022-01-01");
+  });
+  it("names a refused index, and nothing else", () => {
+    const text = "This download can't run: 7 is not a current index in the instrument master with an Upstox key";
+    expect(nameIndex(text, 7, "NIFTY 50 NSE IDX")).toBe("This download can't run: NIFTY 50 NSE IDX is not a current index in the instrument master with an Upstox key");
+    expect(nameIndex(text, 8, "X")).toBe(text);
+    expect(nameIndex(text, undefined, "X")).toBe(text);
   });
 });

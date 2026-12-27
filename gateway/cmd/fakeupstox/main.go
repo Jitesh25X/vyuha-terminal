@@ -1,6 +1,7 @@
-// Command fakeupstox stands in for Upstox's V3 historical candle API in the e2e tests (scripts/e2e.sh,
-// e2e/downloads.spec.ts). It serves bars like FakeUpstox in quant/tests/test_download_integration.py: three a
-// weekday for 1minute, one for day, newest first. It has no order endpoints. Loopback only; never deployed.
+// Command fakeupstox stands in for Upstox's V3 historical candle API and its expired-instruments API (expired.go) in
+// the e2e tests (scripts/e2e.sh, e2e/*downloads.spec.ts, e2e/panel-expired.spec.ts). It serves bars like FakeUpstox in
+// quant/tests/test_download_integration.py: three a weekday for 1minute, one for day, newest first. It has no order
+// endpoints. Loopback only; never deployed.
 package main
 
 import (
@@ -25,9 +26,9 @@ const maxDelay = 10 * time.Second
 
 type fake struct {
 	bearer   []byte       // the only Authorization accepted
-	delay    atomic.Int64 // ns added to every candle answer
+	delay    atomic.Int64 // ns added to every answer that needs the token
 	requests atomic.Int64 // candle requests with the right token
-	refused  atomic.Int64 // and with a wrong one
+	refused  atomic.Int64 // requests of any kind with a wrong one
 }
 
 func main() {
@@ -60,7 +61,10 @@ func newFake(token string) *fake { return &fake{bearer: []byte("Bearer " + token
 
 func (f *fake) routes() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v3/historical-candle/{key}/{unit}/{value}/{to}/{from}", f.candles)
+	mux.HandleFunc("GET /v3/historical-candle/{key}/{unit}/{value}/{to}/{from}", f.withToken(f.candles))
+	mux.HandleFunc("GET /v2/expired-instruments/expiries", f.withToken(expiries))
+	mux.HandleFunc("GET /v2/expired-instruments/option/contract", f.withToken(contracts))
+	mux.HandleFunc("GET /v2/expired-instruments/historical-candle/{key}/{interval}/{to}/{from}", f.withToken(f.expiredCandles))
 	mux.HandleFunc("GET /stats", func(w http.ResponseWriter, _ *http.Request) {
 		reply(w, http.StatusOK, map[string]int64{"requests": f.requests.Load(), "refused": f.refused.Load()})
 	})
@@ -77,28 +81,45 @@ func (f *fake) routes() http.Handler {
 	return mux
 }
 
-func (f *fake) candles(w http.ResponseWriter, r *http.Request) {
-	if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), f.bearer) != 1 {
-		f.refused.Add(1)
-		reply(w, http.StatusUnauthorized, map[string]string{"status": "error"})
-		return
+// withToken refuses any other token, and answers after the delay.
+func (f *fake) withToken(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), f.bearer) != 1 {
+			f.refused.Add(1)
+			reply(w, http.StatusUnauthorized, map[string]string{"status": "error"})
+			return
+		}
+		select {
+		case <-time.After(time.Duration(f.delay.Load())):
+		case <-r.Context().Done():
+			return
+		}
+		next(w, r)
 	}
+}
+
+var (
+	minuteTimes = []string{"15:29", "12:00", "09:15"}
+	dayTimes    = []string{"00:00"}
+)
+
+func (f *fake) candles(w http.ResponseWriter, r *http.Request) {
+	times := map[string][]string{"minutes/1": minuteTimes, "days/1": dayTimes}[r.PathValue("unit")+"/"+r.PathValue("value")]
+	f.serveBars(w, r, times, func(time.Time) bool { return true })
+}
+
+// serveBars answers for the path's dates: bars at these times on every weekday that traded.
+func (f *fake) serveBars(w http.ResponseWriter, r *http.Request, times []string, traded func(day time.Time) bool) {
 	f.requests.Add(1)
 	from, err1 := time.Parse(time.DateOnly, r.PathValue("from"))
 	to, err2 := time.Parse(time.DateOnly, r.PathValue("to"))
-	times := map[string][]string{"minutes/1": {"15:29", "12:00", "09:15"}, "days/1": {"00:00"}}[r.PathValue("unit")+"/"+r.PathValue("value")]
 	if err1 != nil || err2 != nil || times == nil {
-		reply(w, http.StatusBadRequest, map[string]string{"status": "error"})
-		return
-	}
-	select {
-	case <-time.After(time.Duration(f.delay.Load())):
-	case <-r.Context().Done():
+		badRequest(w)
 		return
 	}
 	bars := [][]any{}
 	for d := to; !d.Before(from); d = d.AddDate(0, 0, -1) {
-		if d.Weekday() == time.Saturday || d.Weekday() == time.Sunday {
+		if d.Weekday() == time.Saturday || d.Weekday() == time.Sunday || !traded(d) {
 			continue
 		}
 		for _, t := range times {
@@ -106,6 +127,10 @@ func (f *fake) candles(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	reply(w, http.StatusOK, map[string]any{"status": "success", "data": map[string]any{"candles": bars}})
+}
+
+func badRequest(w http.ResponseWriter) {
+	reply(w, http.StatusBadRequest, map[string]string{"status": "error"})
 }
 
 func reply(w http.ResponseWriter, status int, body any) {

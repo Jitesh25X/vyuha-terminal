@@ -26,7 +26,7 @@ var permittedDecrypts = map[string]map[string]int{
 	"internal/brokers/service.go:Service.openAudited": {"Open": 1},            // the helper those two go through
 	"internal/crypto/envelope.go:Envelope.Open":       {"Open": 1},            // the implementation itself
 	"cmd/vyuhactl/download.go:runDownload":            {"OpenAccessToken": 1}, // vyuhactl download run
-	"internal/downloads/service.go:Service.handOver":  {"OpenAccessToken": 1}, // POST /data/jobs; it repeats every check itself first
+	"internal/downloads/service.go:Service.handOver":  {"OpenAccessToken": 1}, // POST /data/jobs and /data/jobs/expired-options; it repeats every check itself first
 	"internal/downloads/service.go:Service.start":     {"handOver": 1},        // its only caller, reached after the same checks
 }
 

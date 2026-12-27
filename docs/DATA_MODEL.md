@@ -41,7 +41,9 @@ Four stores, each with one job:
 | `kill_switch` | Kill switch history/current | One active row per scope |
 | `discipline_state` | Loss/win streaks and lockouts | Keyed by `(user_id, is_paper)`: paper and live streaks and lockouts are separate (migration 000012); `is_paper` has no default, so every writer names the mode. Streaks count **trading days only**; no-trade days don't break a streak |
 | `cost_schedule` | Effective-dated charges | Must carry `source_url` + `verified_by` before use in live P&L; `verified_by` and `verified_at` are set together. Dates are inclusive; an open row has `effective_to` NULL. `product`, `share_group` (BSE equity only) and `underlying` (futures and options only) narrow a row; NULL = any. `applies_to` lists the components a `pct_of_components` row (GST) is charged on; basis `pct_intrinsic` is STT on exercised options; `note` records a weak source or start date. One row per key and `effective_from`, with NULLs equal (migration 000016) |
-| `dataset`, `download_job` | Data lake catalogue and jobs | Idempotent by (instrument, interval, source, range) |
+| `dataset`, `download_job` | Data lake catalogue and jobs | Idempotent by (instrument, interval, source, range). `dataset.kind` `options_expired` rows carry the underlying index's `instrument_id`, so anything that reads bars must filter on `kind = 'bars'`. A `download_job.spec` without a `kind` is a bars job |
+| `expired_contract` | Expired index options as the broker listed them (migration 000017) | Strike, type, lot size and the broker's opaque key; `raw` is the broker's row with decimals as strings (the unit of its `tick_size` isn't documented). INSERT only: a contract that later differs, or is missing from the broker's list, fails the job, and so does a stored expiry the broker no longer lists although it still lists an earlier one. If the index is listed again under a new `instrument.id`, stored expiries stay with the old id |
+| `expired_coverage` | Date ranges of an expired contract that a download has finished (migration 000017) | Only proven days: a trading day on which some contract of the expiry has a bar. The contract itself may have no bars there: it didn't trade. Never a day the calendar had closed, so ranges stop at weekends and holidays. Always with a `dataset` row for the expiry's file. INSERT only |
 | `backtest_run` | Backtest jobs and metrics | `sweep_id`, `split` for walk-forward |
 | `workspace_layout`, `watchlist`, `alert_rule`, `alert_event` | UI state and alerts | |
 | `feed_source`, `story` | Ingestion | `exchange` feeds can't be enabled until `tos_reviewed` |
@@ -113,11 +115,13 @@ ORDER BY score DESC
 ```
 $DATA_LAKE_DIR/
   bars/source=<zerodha|upstox>/interval=<1minute|day|...>/instrument_id=<id>/year=<yyyy>/part-0.parquet
-  options_expired/source=upstox/underlying=<NIFTY>/expiry=<yyyy-mm-dd>/interval=1minute/part-0.parquet
+  options_expired/source=upstox/underlying=<NIFTY>/expiry=<yyyy-mm-dd>/interval=<1minute|day>/part-0.parquet
   backtests/<run_id>/{equity.parquet, trades.parquet, orders.parquet, report.json}
   factors/<yyyy-mm-dd>/{exposures.parquet, returns.parquet, cov.parquet}
 ```
 Parquet schema for bars: `ts: timestamp[us, UTC], open/high/low/close: int64 (price units), volume: int64, oi: int64`. Write with zstd compression and row groups of 128 MB. Every write registers a `dataset` row with a sha256.
+
+Expired options (`options_expired`, M4.1b): one file per expiry and interval, holding every contract downloaded. Columns are `contract_id: int64` (`expired_contract.id`), `strike: int64` (price units), `option_type: string` (`CE`/`PE`), then the bar columns, sorted by `(contract_id, ts)`, which is also the unique key. The lot size of the day is in `expired_contract`. A stored row is never changed: when a download brings the same key again, the stored row wins. The files name contracts by id, so migration 000017 can't be reversed while any contract is stored, and the lake and the database must be backed up and restored together. Before a job fetches anything it compares each expiry's file with the database, and ends `LAKE_MISMATCH` if the file is missing, unreadable or has fewer rows than its `dataset` row says, if there is coverage but no `dataset` row, or if the file holds a contract (id, strike, type) that isn't in `expired_contract` for that expiry. More rows than catalogued are normal after a crash: the next record catches up. There is no automatic repair: restore the files and the database that match, then run the job again. The row count is checked again with each write and before an expiry's last record, in case a file is lost while the job runs.
 
 ## 6. Retention
 | Data | Retention |

@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"slices"
+	"strings"
 
 	"github.com/google/uuid"
 	openapi_types "github.com/oapi-codegen/runtime/types"
@@ -16,7 +18,11 @@ import (
 const (
 	defaultJobs, maxJobs         = 50, 200
 	defaultDatasets, maxDatasets = 200, 1000
+	maxDaysBeforeExpiry          = 90
 )
+
+// strikePattern is numeric(18,4), as in openapi.yaml.
+var strikePattern = regexp.MustCompile(`^[0-9]{1,14}(\.[0-9]{1,4})?$`)
 
 var errNoDownloads = errors.New("download routes not configured")
 
@@ -33,6 +39,14 @@ func (p dataProblem) VisitListDataJobsResponse(w http.ResponseWriter) error  { r
 func (p dataProblem) VisitGetDataJobResponse(w http.ResponseWriter) error    { return p.write(w) }
 func (p dataProblem) VisitCancelDataJobResponse(w http.ResponseWriter) error { return p.write(w) }
 func (p dataProblem) VisitListDatasetsResponse(w http.ResponseWriter) error  { return p.write(w) }
+
+func (p dataProblem) VisitCreateExpiredOptionsJobResponse(w http.ResponseWriter) error {
+	return p.write(w)
+}
+
+func (p dataProblem) VisitListExpiredOptionsDatasetsResponse(w http.ResponseWriter) error {
+	return p.write(w)
+}
 
 // refusals gives each refusal code its status and title.
 var refusals = map[string]struct {
@@ -100,11 +114,51 @@ func (s *Server) CreateDataJob(ctx context.Context, req CreateDataJobRequestObje
 	if err != nil {
 		return dataError(err)
 	}
-	id, err := uuid.Parse(st.JobID)
+	out, err := startedJSON(st)
 	if err != nil {
 		return nil, err
 	}
-	return CreateDataJob202JSONResponse{
+	return CreateDataJob202JSONResponse(out), nil
+}
+
+// CreateExpiredOptionsJob starts a download of one index's expired options.
+func (s *Server) CreateExpiredOptionsJob(ctx context.Context, req CreateExpiredOptionsJobRequestObject) (CreateExpiredOptionsJobResponseObject, error) {
+	if s.downloads == nil {
+		return nil, errNoDownloads
+	}
+	b := req.Body
+	if b == nil {
+		return badData("a body is required"), nil
+	}
+	if detail := checkExpiredJob(b); detail != "" {
+		return badData(detail), nil
+	}
+	r := downloads.Request{
+		AccountID: b.AccountId.String(), Interval: string(b.Interval), From: b.ExpiryFrom.Time,
+		Expired: &downloads.ExpiredOptions{
+			UnderlyingID: b.UnderlyingId, DaysBeforeExpiry: b.DaysBeforeExpiry, StrikeMin: b.StrikeMin, StrikeMax: b.StrikeMax,
+		},
+	}
+	if b.ExpiryTo != nil {
+		r.To = &b.ExpiryTo.Time
+	}
+	st, err := s.downloads.Start(ctx, ClaimsFrom(ctx).Subject, clientMeta(ctx).IP, r)
+	if err != nil {
+		return dataError(err)
+	}
+	out, err := startedJSON(st)
+	if err != nil {
+		return nil, err
+	}
+	return CreateExpiredOptionsJob202JSONResponse(out), nil
+}
+
+func startedJSON(st *downloads.Started) (DataJobStarted, error) {
+	id, err := uuid.Parse(st.JobID)
+	if err != nil {
+		return DataJobStarted{}, err
+	}
+	return DataJobStarted{
 		JobId: id, Status: DataJobStatus(st.Status), Total: st.Total, Done: st.Done, EstimatedMinutes: st.EstimatedMinutes,
 		From: openapi_types.Date{Time: st.From}, To: openapi_types.Date{Time: st.To},
 	}, nil
@@ -132,6 +186,31 @@ func checkDataJob(b *DataJobRequest) string {
 		seen[id] = true
 	}
 	return ""
+}
+
+// checkExpiredJob is checkDataJob for expired options.
+func checkExpiredJob(b *ExpiredOptionsJobRequest) string {
+	switch {
+	case b.AccountId == uuid.Nil:
+		return "account_id is required"
+	case b.UnderlyingId < 1:
+		return "underlying_id is required and must be positive"
+	case !b.Interval.Valid():
+		return "interval must be 1minute or day"
+	case b.ExpiryFrom.IsZero():
+		return "expiry_from is required (YYYY-MM-DD)"
+	case b.DaysBeforeExpiry != nil && (*b.DaysBeforeExpiry < 0 || *b.DaysBeforeExpiry > maxDaysBeforeExpiry):
+		return fmt.Sprintf("days_before_expiry must be 0 to %d", maxDaysBeforeExpiry)
+	case !validStrike(b.StrikeMin):
+		return "strike_min must be a decimal string above 0 with at most 14 digits and 4 decimals"
+	case !validStrike(b.StrikeMax):
+		return "strike_max must be a decimal string above 0 with at most 14 digits and 4 decimals"
+	}
+	return ""
+}
+
+func validStrike(s *string) bool {
+	return s == nil || (strikePattern.MatchString(*s) && strings.ContainsAny(*s, "123456789"))
 }
 
 // ListDataJobs lists the jobs the user may see.
@@ -217,6 +296,29 @@ func (s *Server) ListDatasets(ctx context.Context, req ListDatasetsRequestObject
 	return out, nil
 }
 
+// ListExpiredOptionsDatasets lists the expired options in the lake (metadata only).
+func (s *Server) ListExpiredOptionsDatasets(ctx context.Context, req ListExpiredOptionsDatasetsRequestObject) (ListExpiredOptionsDatasetsResponseObject, error) {
+	if s.downloads == nil {
+		return nil, errNoDownloads
+	}
+	limit, ok := limitParam(req.Params.Limit, defaultDatasets, maxDatasets)
+	if !ok {
+		return badData(fmt.Sprintf("limit must be 1 to %d", maxDatasets)), nil
+	}
+	rows, err := s.downloads.ExpiredDatasets(ctx, ClaimsFrom(ctx).Subject, limit)
+	if err != nil {
+		return dataError(err)
+	}
+	out := make(ListExpiredOptionsDatasets200JSONResponse, len(rows))
+	for i, d := range rows {
+		out[i] = ExpiredOptionsDataset{
+			UnderlyingId: d.UnderlyingID, Underlying: d.Underlying, Expiry: openapi_types.Date{Time: d.Expiry}, Interval: d.Interval,
+			Source: ExpiredOptionsDatasetSource(d.Source), Contracts: d.Contracts, From: d.From, To: d.To, RowCount: d.RowCount,
+		}
+	}
+	return out, nil
+}
+
 func dataJobJSON(j downloads.Job) (DataJob, error) {
 	id, err := uuid.Parse(j.ID)
 	if err != nil {
@@ -226,10 +328,15 @@ func dataJobJSON(j downloads.Job) (DataJob, error) {
 	if err != nil {
 		return DataJob{}, err
 	}
-	return DataJob{
-		Id: id, AccountId: account, RequestedBy: j.RequestedBy, Interval: j.Interval,
+	out := DataJob{
+		Id: id, AccountId: account, RequestedBy: j.RequestedBy, Kind: DataJobKind(j.Kind), Underlying: j.Underlying, Interval: j.Interval,
 		From: openapi_types.Date{Time: j.From}, To: openapi_types.Date{Time: j.To}, InstrumentCount: j.InstrumentCount,
+		DaysBeforeExpiry: j.DaysBeforeExpiry, StrikeMin: j.StrikeMin, StrikeMax: j.StrikeMax,
 		Status: DataJobStatus(j.Status), Done: j.Done, Total: j.Total, NewBars: j.NewBars, Error: j.Error,
-		CreatedAt: j.CreatedAt, UpdatedAt: j.UpdatedAt, CanCancel: j.CanCancel,
-	}, nil
+		DaysBeforeFirstBar: j.DaysBeforeFirstBar, DaysWithoutBars: j.DaysWithoutBars, CreatedAt: j.CreatedAt, UpdatedAt: j.UpdatedAt, CanCancel: j.CanCancel,
+	}
+	if j.EarliestExpiryListed != nil {
+		out.EarliestExpiryListed = &openapi_types.Date{Time: *j.EarliestExpiryListed}
+	}
+	return out, nil
 }

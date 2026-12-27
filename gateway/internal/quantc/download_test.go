@@ -54,7 +54,7 @@ func TestDownloadRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if plan.JobID != testJob || plan.Chunks != 3 || plan.Total != 5 || plan.Done != 2 || plan.EstimatedMinutes != 0.1 ||
+	if plan.JobID != testJob || plan.Chunks != 3 || plan.Total != 5 || plan.Done != 2 || plan.EstimatedMinutes == nil || *plan.EstimatedMinutes != 0.1 ||
 		plan.To.Format(time.DateOnly) != "2026-02-01" {
 		t.Fatalf("plan %+v", plan)
 	}
@@ -70,6 +70,40 @@ func TestDownloadRoundTrip(t *testing.T) {
 	}
 	if string(token) != testToken {
 		t.Fatal("the caller's token is the caller's to zero")
+	}
+}
+
+func TestPrepareExpired(t *testing.T) {
+	var path, body string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		path, body = r.Method+" "+r.URL.Path+" "+r.Header.Get("X-Vyuha-Internal"), string(raw)
+		_, _ = io.WriteString(w, `{"job_id":"`+testJob+`","chunks":0,"total":0,"done":4,"estimated_minutes":null,"from":"2026-01-01","to":"2026-02-01"}`)
+	}))
+	defer srv.Close()
+	plan, err := New(srv.URL).PrepareExpired(context.Background(), &ExpiredRequest{
+		AccountID: "a", Username: "meera", UnderlyingID: 51, Interval: "day", ExpiryFrom: "2026-01-01", DaysBeforeExpiry: 0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Not 0 minutes: not known.
+	if plan.JobID != testJob || plan.Total != 0 || plan.Done != 4 || plan.EstimatedMinutes != nil || plan.To.Format(time.DateOnly) != "2026-02-01" {
+		t.Fatalf("plan %+v", plan)
+	}
+	// The days are sent even when 0, or quant would use its own default. What else isn't set isn't sent.
+	if path != "POST /internal/download/expired-jobs 1" || body != `{"account_id":"a","username":"meera","underlying_id":51,"interval":"day","expiry_from":"2026-01-01","days_before_expiry":0}` {
+		t.Fatalf("%s %s", path, body)
+	}
+
+	busy := httptest.NewServer(answer(http.StatusConflict, `{"code":"DOWNLOAD_ALREADY_RUNNING","job_id":"`+testJob+`"}`))
+	defer busy.Close()
+	var refused *RefusedError
+	if _, err := New(busy.URL).PrepareExpired(context.Background(), &ExpiredRequest{}); !errors.As(err, &refused) || refused.JobID != testJob {
+		t.Fatalf("err = %v", err)
+	}
+	if _, err := New("http://10.0.0.5:8090").PrepareExpired(context.Background(), &ExpiredRequest{}); !errors.Is(err, ErrNotLoopback) {
+		t.Fatalf("err = %v", err)
 	}
 }
 
